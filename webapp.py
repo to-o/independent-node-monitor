@@ -131,11 +131,11 @@ class Dashboard:
         if campaign.get("legacy_download_changed_utc"):config["download_changed_utc"]=campaign["legacy_download_changed_utc"]
         planned=campaign.get("planned_slots",144)
         start=iso_epoch(campaign.get("anchor_utc_epoch"));end=iso_epoch(campaign.get("deadline_utc_epoch"))
-        status="completed" if campaign.get("state")=="complete" else "running"
+        status={"complete":"completed","stopped":"stopped"}.get(campaign.get("state"),"running")
         row={"id":BASELINE,"name":"既有24小时测试","status":status,"config":config,
              "slots":counts(self.root/"monitor.sqlite3"),"download_slots":{},
              "planned_slots":planned,"start":start,"end":end,
-             "finished_utc":campaign.get("completed_utc"),"is_baseline":True}
+             "finished_utc":campaign.get("stopped_utc") or campaign.get("completed_utc"),"is_baseline":True}
         row["next_schedule"]=schedule_info(row,self.root)
         row["elapsed_slots"]=elapsed_for(row,self.root)
         return row

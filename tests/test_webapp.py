@@ -56,6 +56,12 @@ class WebTests(unittest.TestCase):
         code,p=self.request("/api/jobs/"+p["id"]+"/stop",{},auth=True)
         self.assertEqual(code,200);self.assertEqual(p["status"],"stopped")
         self.assertEqual(self.request("/api/jobs/baseline/stop",{},auth=True)[0],409)
+    def test_old_baseline_stopped_selects_new_queued_task(self):
+        p=self.root/"campaign.json";m=json.loads(p.read_text());m.update(state="stopped",stopped_utc="2026-12-30T12:29:00+00:00");p.write_text(json.dumps(m))
+        code,job=self.request("/api/jobs",{"name":"new test"},auth=True);self.assertEqual(code,201)
+        _,result=self.request("/api/status");self.assertEqual(result["jobs"][0]["status"],"stopped")
+        self.assertEqual(result["active_id"],job["id"])
+        self.assertEqual(result["jobs"][0]["finished_utc"],m["stopped_utc"])
     def test_default_is_most_recent_completed_task(self):
         p=self.root/"campaign.json"
         m=json.loads(p.read_text());m.update(state="complete",completed_utc="2026-12-30T20:00:00+00:00")
