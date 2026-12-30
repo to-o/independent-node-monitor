@@ -1,0 +1,28 @@
+# Copy to /etc/systemd/system/independent-node-monitor.service.
+# Replace MONITOR_USER and installation/state paths, and supply the private
+# EnvironmentFile. Keep interface restriction synchronized with configuration.
+[Unit]
+Description=Independent proxy node measurement campaign
+Wants=network-online.target
+After=network-online.target NetworkManager.service
+
+[Service]
+Type=simple
+User=MONITOR_USER
+WorkingDirectory=/opt/independent-node-monitor
+EnvironmentFile=/etc/independent-node-monitor.env
+ExecStart=/usr/bin/python3 /opt/independent-node-monitor/supervisor.py
+Restart=on-failure
+RestartSec=15s
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=15s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/path/to/private-state
+RestrictNetworkInterfaces=lo wlo1
+
+[Install]
+WantedBy=multi-user.target
