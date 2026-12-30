@@ -35,7 +35,8 @@
         <div class="progress-track"><div id="progress-bar"></div></div>
         <div class="progress-notes" id="progress-notes"></div>
       </div>
-      <div id="campaign-meta" class="campaign-meta"></div>
+      <div class="next-schedule" id="next-schedule" hidden></div>
+      <details class="campaign-settings" id="campaign-settings"><summary>查看测试配置</summary><div id="campaign-meta" class="campaign-meta"></div></details>
     </section>
     <section class="recommendation surface" id="recommendation" aria-live="polite">
       <div class="signal-logo" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none"><path d="M6 21v-5m5 5V11m5 10V7m5 14V4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></div>
@@ -44,24 +45,24 @@
     </section>
     <section class="surface ranking" aria-labelledby="ranking-title">
       <div class="section-head">
-        <div><h2 id="ranking-title">节点排名 <span class="count" id="node-count"></span></h2><p>优先考虑持续可达性、慢请求和有效样本；速度并不代表稳定。</p></div>
+        <div><h2 id="ranking-title">节点评分 <span class="count" id="node-count"></span></h2><p>先看是否稳定访问，再看响应速度。样本不足不排名。</p></div>
         <div class="table-controls"><div class="segmented" id="ranking-mode" aria-label="排序模式">
           <button type="button" data-mode="overall" aria-pressed="true" class="selected">综合</button><button type="button" data-mode="openai" aria-pressed="false">OpenAI 优先</button><button type="button" data-mode="download" aria-pressed="false">下载优先</button>
         </div><label class="search"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.7"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><input type="search" id="search" placeholder="搜索节点" autocomplete="off"></label></div>
       </div>
       <div class="table-wrap">
         <table id="rank-table">
-          <thead><tr><th scope="col" class="tiny-col">排名</th><th scope="col">节点</th><th scope="col">评分</th><th scope="col">Google<span>成功率 / P95</span></th><th scope="col">OpenAI API<span>可达率 / P95</span></th><th scope="col">下载<span>有效吞吐</span></th><th scope="col">当前覆盖<span>有效样本 / 已到时段</span></th><th scope="col"><span class="sr-only">详情</span></th></tr></thead>
+          <thead><tr><th scope="col" class="tiny-col">排名</th><th scope="col">节点</th><th scope="col">评分</th><th scope="col">Google<span>可达率 / P95</span></th><th scope="col">OpenAI API<span>可达率 / P95</span></th><th scope="col">下载<span>有效吞吐</span></th><th scope="col">采样覆盖<span>评分有效轮次 / 已到期</span></th><th scope="col"><span class="sr-only">详情</span></th></tr></thead>
           <tbody id="rank-body"><tr><td colspan="8" class="empty-cell">正在加载排名…</td></tr></tbody>
         </table>
       </div>
-      <div class="table-footer"><span id="ranking-summary">—</span><div class="table-foot-actions"><label class="export-control" id="export-control" hidden><span>导出 CSV</span><select id="export-kind" aria-label="选择导出文件"><option value="rank">节点评分</option><option value="samples">采样记录</option><option value="endpoint">入口 ICMP</option></select></label><button id="export-button" class="button subtle" hidden type="button">下载</button><button id="show-all" class="button subtle" hidden type="button">展开全部</button></div></div>
-      <p class="footnote">OpenAI 仅验证 API 网关的真实 HTTPS 可达性，不代表已登录 ChatGPT 可用。无有效采样或未执行测速以「—」表示；不同任务的结果不混合排名。</p>
+      <div class="table-footer"><span id="ranking-summary">—</span><div class="table-foot-actions"><label class="export-control" id="export-control" hidden><span>导出 CSV</span><select id="export-kind" aria-label="选择导出文件"><option value="rank">节点评分</option><option value="samples">采样记录</option><option value="endpoint">入口 ICMP</option><option value="slots">计划时隙</option><option value="local_baseline">本机网络</option><option value="node_dns">入口 DNS</option></select></label><button id="export-button" class="button subtle" hidden type="button">下载</button><button id="show-all" class="button subtle" hidden type="button">展开全部</button></div></div>
+      <p class="footnote">OpenAI 仅验证 API 网关的真实 HTTPS 可达性，不代表已登录 ChatGPT 可用。P95 仅统计可达请求，样本不足时仅供参考。不同任务不混合排名；下载 3 次有效测速后才参加下载排名。</p>
     </section>
   </section>
   <section id="history-page" hidden>
     <section class="surface history" aria-labelledby="history-title">
-      <div class="section-head"><div><div class="eyebrow">持续对比</div><h1 id="history-title">历史任务</h1><p>每轮任务独立保存配置、原始采样及统计结果。</p></div></div>
+      <div class="section-head"><div><div class="eyebrow">持续对比</div><h1 id="history-title">历史任务</h1><p>独立保存每轮原始记录。不同网络、配置、时段及评分版本的结果不混排。</p></div></div>
       <div id="history-list" class="history-list"></div>
     </section>
   </section>
@@ -98,7 +99,7 @@
         <div class="node-select-toolbar"><label class="select-all"><input id="select-all" type="checkbox" checked> 全选</label><input id="inventory-search" type="search" placeholder="筛选节点"></div>
         <div id="node-select" class="node-select"></div>
       </fieldset>
-      <fieldset><legend>操作授权</legend><label class="field">管理令牌<input name="token" type="password" autocomplete="off" spellcheck="false" placeholder="仅用于本次操作" required><small>令牌不会写入浏览器存储，也不会出现在 URL 中。</small></label></fieldset>
+      <fieldset><legend>操作授权</legend><label class="field">管理令牌<input name="token" type="password" autocomplete="off" spellcheck="false" placeholder="仅用于本次操作" required><small>令牌仅用于本次操作，不写入存储。普通 HTTP 不加密，请仅在可信局域网操作；建议本机或 HTTPS 授权。</small></label></fieldset>
       <div id="create-error" class="form-warning error" hidden role="alert"></div>
     </div>
     <div class="drawer-foot"><button class="button subtle" data-close="task-dialog" type="button">取消</button><button id="submit-task" class="button primary" type="submit">开始测试</button></div>
@@ -107,7 +108,7 @@
 <dialog id="stop-dialog" class="modal" aria-labelledby="stop-title">
  <form id="stop-form" novalidate>
   <h2 id="stop-title">停止当前测试？</h2><p>已采集的记录会保留，尚未开始的测试轮次将不再执行。</p>
-  <label class="field">管理令牌<input name="token" type="password" required autocomplete="off" placeholder="输入令牌以确认"></label>
+  <label class="field">管理令牌<input name="token" type="password" required autocomplete="off" placeholder="输入令牌以确认"><small>请仅在可信局域网使用；普通 HTTP 不加密。</small></label>
   <div id="stop-error" class="form-warning error" hidden role="alert"></div>
   <div class="modal-actions"><button class="button subtle" type="button" data-close="stop-dialog">取消</button><button class="button danger-solid" id="submit-stop" type="submit">确认停止</button></div>
  </form>

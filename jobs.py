@@ -119,6 +119,55 @@ def digest(data):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+def _file_digest(path, private_mode=None):
+    """Hash trusted owner-only bytes without exporting file contents."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or (private_mode is not None and
+                (info.st_uid != os.getuid() or info.st_mode & private_mode)):
+            raise ValueError("runtime version requires trusted regular files")
+        h = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(MIB), b""):
+            h.update(chunk)
+        return h.hexdigest()
+
+
+def runtime_fingerprints(root):
+    # A change to the actual transport, its binary or measurement rules is
+    # a new version even when the node display name/ID is unchanged. Do not
+    # put these credential-derived fingerprints into job.json or exports.
+    source = Path(__file__).resolve().parent
+    rules = {}
+    for name in ("monitor.py", "supervisor.py", "network_metrics.py", "diagnostics.py", "quality.py"):
+        path = source / name
+        if path.is_file():
+            rules[name] = _file_digest(path)
+    private_directory(root / "core")
+    private_directory(root / "bin")
+    return {"template": _file_digest(root / "core" / "config.yaml", 0o077),
+            "core": _file_digest(root / "bin" / "mihomo", 0o022),
+            "rules": digest(rules)}
+
+
+def refresh_runtime_version(root):
+    """Worker-owned private manifest; Web reads only the opaque version ID."""
+    public = root / ".runtime-version.json"
+    private = root / ".runtime-fingerprints.json"
+    fingerprints = runtime_fingerprints(root)
+    prior = read_json(private) if private.exists() else None
+    visible = read_json(public) if public.exists() else None
+    if (isinstance(prior, dict) and prior.get("fingerprints") == fingerprints and
+            isinstance(prior.get("version"), str) and JOB_ID.fullmatch(prior["version"]) and
+            visible == {"version":prior["version"]}):
+        return prior
+    value = {"version": uuid.uuid4().hex, "fingerprints": fingerprints}
+    atomic_json(private, value)
+    atomic_json(public, {"version":value["version"]})
+    return value
+
+
 def int_config(config, field, default, low, high):
     value = config.get(field, default)
     if type(value) is not int or not low <= value <= high:
@@ -207,6 +256,12 @@ class JobStore:
     def create(self, config):
         rows = inventory(self.root / "nodes.json")
         normalized = normalize(config, rows)
+        try:
+            version = read_json(self.root / ".runtime-version.json")["version"]
+            if not isinstance(version, str) or not JOB_ID.fullmatch(version):
+                raise ValueError("invalid runtime version")
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            raise ValueError("测试运行环境尚未就绪；等待 worker 校验后再创建任务") from None
         with file_lock(self.lock):
             # Only one active job plus one queued job is needed for ordinary use, but allow
             # a bounded backlog instead of unlimited credential/data copies.
@@ -217,7 +272,7 @@ class JobStore:
             private_directory(path, create=True)
             job = dict(id=jid, status="queued", created_utc=utc(self.root), started_utc=None,
                        finished_utc=None, error=None, config=normalized,
-                       inventory_version=digest(rows))
+                       inventory_version=digest(rows), template_version=version)
             atomic_json(path / "job.json", job)
             return job
 
@@ -310,10 +365,18 @@ def prepare_job(store, job):
     if marker.exists():
         # Resume the same snapshot; never silently replace the runtime on restart.
         selected = inventory(path / "nodes.json")
-        if read_json(path / "config.json") != job["config"] or [n["id"] for n in selected] != job["config"]["node_ids"]:
-            raise ValueError("stored task snapshot changed")
+        saved = read_json(marker)
+        if (read_json(path / "config.json") != job["config"] or
+                [n["id"] for n in selected] != job["config"]["node_ids"] or
+                not job.get("template_version") or saved.get("version") != job["template_version"] or
+                saved.get("fingerprints") != runtime_fingerprints(path) or
+                saved.get("inventory") != digest(selected)):
+            raise ValueError("stored task snapshot changed or runtime version cannot be verified")
         return selected
     rows = inventory(root / "nodes.json")
+    manifest = refresh_runtime_version(root)
+    if job.get("template_version") != manifest["version"]:
+        raise ValueError("authorized runtime changed or was not frozen; create a new task")
     if digest(rows) != job["inventory_version"]:
         raise ValueError("authorized node inventory changed; create a new task")
     if normalize(job["config"], rows) != job["config"]:
@@ -328,7 +391,13 @@ def prepare_job(store, job):
     private_copy(root / "bin" / "mihomo", path / "bin" / "mihomo", 0o700)
     atomic_json(path / "nodes.json", selected)
     atomic_json(path / "config.json", job["config"])
-    atomic_json(marker, {"prepared_utc": utc(root), "listener_ports": [n["port"] for n in rows]})
+    # Check the copied bytes, not merely file names/metadata. This also
+    # detects a concurrent template replacement during the snapshot copy.
+    if runtime_fingerprints(path) != manifest["fingerprints"]:
+        raise ValueError("runtime changed during preparation")
+    atomic_json(marker, {"prepared_utc": utc(root), "listener_ports": [n["port"] for n in rows],
+                         "version": manifest["version"], "fingerprints": manifest["fingerprints"],
+                         "inventory": digest(selected)})
     return selected
 
 
@@ -350,6 +419,18 @@ def stop_snapshot(path):
         if meta.get("state") != "complete":
             meta.update(state="stopped",stopped_utc=utc(path))
             atomic_json(campaign,meta)
+
+
+def refresh_stopped_report(path):
+    if not (path/"monitor.sqlite3").is_file() or not (path/"campaign.json").is_file():
+        return
+    try:
+        # Independent report-only process: no test network or proxy listener.
+        subprocess.run([sys.executable,str(Path(__file__).resolve().with_name("monitor.py")),"--report"],
+                       env={**os.environ,"NODE_MONITOR_STATE":str(path)},stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL,check=False,timeout=30)
+    except (OSError,subprocess.TimeoutExpired):
+        pass  # derived data must not prevent task stop
 
 
 class Worker:
@@ -401,8 +482,10 @@ class Worker:
             return False
         job = active[0]
         if job["status"] == "stopping":
-            stop_snapshot(self.store.job_path(job["id"]))
+            path=self.store.job_path(job["id"])
+            stop_snapshot(path)
             self.store.finish(job["id"], "stopped")
+            refresh_stopped_report(path)
             return True
         # Check all template listeners before claiming a new run, not only chosen nodes.
         # No existing services or processes are altered.
@@ -444,8 +527,10 @@ class Worker:
             path = self.store.job_path(job["id"]) / "campaign.json"
             completed = path.exists() and read_json(path).get("state") == "complete"
             if self.store.get(job["id"])["status"] == "stopping":
-                stop_snapshot(self.store.job_path(job["id"]))
+                path=self.store.job_path(job["id"])
+                stop_snapshot(path)
                 self.store.finish(job["id"], "stopped")
+                refresh_stopped_report(path)
             elif rc == 0 and completed:
                 self.store.finish(job["id"], "completed")
             else:
@@ -457,7 +542,21 @@ class Worker:
 
     def run(self):
         with file_lock(self.store.jobs / ".worker.lock", blocking=False):
+            # Publish a version even while the existing baseline is running,
+            # so a user may queue new jobs without Web opening the template.
+            previous_signature = None
             while not self.shutdown:
+                try:
+                    root = self.store.root
+                    paths = (root / "core" / "config.yaml", root / "bin" / "mihomo")
+                    signature = tuple((x.stat().st_ino, x.stat().st_mtime_ns, x.stat().st_ctime_ns, x.stat().st_size) for x in paths)
+                    if signature != previous_signature or not all((root / name).is_file() for name in (".runtime-version.json",".runtime-fingerprints.json")):
+                        refresh_runtime_version(root)
+                        previous_signature = signature
+                except (OSError, ValueError):
+                    # Invalid/missing inputs are not authorized for new work.
+                    (self.store.root / ".runtime-version.json").unlink(missing_ok=True)
+                    previous_signature = None
                 try:
                     complete = self.step()
                 except (OSError, ValueError, KeyError):

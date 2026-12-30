@@ -157,7 +157,32 @@ class MonitorTests(unittest.TestCase):
             self.assertEqual(m.percentile([2, 8, 50], .95), 50)
             m.report(conn)
             self.assertTrue((self.root / "summary.json").exists())
+            self.assertFalse((self.root / "samples.csv").exists())
+            import quality
+            expected = quality.rank(m.DB,NODES,None,sites=m.SITES)
+            self.assertEqual(json.loads((self.root/"summary.json").read_text())["ranking"],expected)
+            import csv
+            with (self.root/"rank.csv").open(encoding="utf-8-sig") as f:
+                reader=csv.DictReader(f)
+                report=list(reader)
+                self.assertEqual(reader.fieldnames,["job_id",*quality.RANK_COLUMNS])
+            self.assertEqual([x["id"] for x in report],[x["id"] for x in expected])
+            m.report(conn,export_samples=True)
             self.assertTrue((self.root / "samples.csv").exists())
+
+    def test_no_new_probe_near_next_schedule_window(self):
+        with mock.patch.object(m,"ROUND_DEADLINE",m.time.monotonic()+1), \
+             mock.patch.object(m.http.client,"HTTPSConnection") as connection:
+            self.assertIsNone(m.probe(NODES[0],"google"))
+            connection.assert_not_called()
+
+    def test_report_failure_does_not_change_committed_round(self):
+        with contextlib.closing(m.db()) as conn:
+            conn.execute("INSERT INTO rounds(id,start,status) VALUES(1,?,'complete')",(m.utc(),))
+            conn.commit()
+            with mock.patch.object(m,"report",side_effect=OSError("simulated disk failure")):
+                m.safe_report(conn)
+            self.assertEqual(conn.execute("SELECT status FROM rounds WHERE id=1").fetchone(),("complete",))
 
     def test_supervisor_expiry_keeps_existing_deadline_without_network(self):
         anchor = 1_800_000_000

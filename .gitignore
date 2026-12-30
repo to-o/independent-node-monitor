@@ -37,3 +37,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+
+# Additional private runtime files (never publish)
+.runtime-*.json
+web-admin-token
+*.bundle

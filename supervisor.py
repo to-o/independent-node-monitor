@@ -49,17 +49,37 @@ def record_slot(c, meta, table, interval, slot, status, note=None, network=None,
     c.commit()
 
 
-def next_slot(c, meta, table, interval, planned, now):
+def next_slot(c, meta, table, interval, planned, now, blocked_by=None):
     """Fill elapsed gaps once. Never schedule probes for elapsed slots."""
     current = math.floor((now-meta["anchor_utc_epoch"])/interval)
+    existing = {row[0] for row in c.execute(f"SELECT slot FROM {table}")}
     for slot in range(min(max(current, 0), planned)):
-        if not c.execute(f"SELECT 1 FROM {table} WHERE slot=?", (slot,)).fetchone():
-            record_slot(c, meta, table, interval, slot, "missed", "device offline, restart or prior round delayed")
+        if slot not in existing:
+            note = ("blocked by "+blocked_by) if blocked_by else "device offline or supervisor not running"
+            record_slot(c, meta, table, interval, slot, "missed", note)
     if current < 0 or current >= planned:
         return None
     if c.execute(f"SELECT 1 FROM {table} WHERE slot=?", (current,)).fetchone():
         return None
     return current
+
+
+def choose_due(meta, due, now):
+    """Run one cadence at a time and leave a window for the next due cadence.
+
+    On collisions the low-frequency download/ICMP batch runs first, with at
+    most half of the time to the next slot. Slow website rounds never launch
+    new probes across the next download boundary.
+    """
+    selected = next((entry for entry in due if entry[3] == "download"), due[0])
+    future = [meta["deadline_utc_epoch"]]
+    for _, interval, _, _ in schedules(meta):
+        next_index = math.floor((now-meta["anchor_utc_epoch"])/interval)+1
+        future.append(meta["anchor_utc_epoch"]+next_index*interval)
+    end = min(future)
+    if len(due)>1:
+        end = now+(end-now)/2
+    return selected, end
 
 
 def recover_interrupted(c):
@@ -74,7 +94,7 @@ def recover_interrupted(c):
     c.commit()
 
 
-def execute_slot(c, meta, table, interval, slot, kind):
+def execute_slot(c, meta, table, interval, slot, kind, *, window_end=None):
     wifi = m.wifi_ready()
     if not wifi:
         record_slot(c, meta, table, interval, slot, "wifi_unavailable",
@@ -82,19 +102,25 @@ def execute_slot(c, meta, table, interval, slot, kind):
         return
     if m.stopped() or m.campaign_expired():
         return
+    if window_end is not None and window_end-m.now_utc().timestamp() <= m.PROBE_WINDOW:
+        record_slot(c, meta, table, interval, slot, "missed", "remaining sampling window too short", network=wifi)
+        return
     record_slot(c, meta, table, interval, slot, "running", network=wifi)
     try:
-        rid = m.run(slot, kind)
+        rid = m.run(slot,kind,window_end=window_end) if window_end is not None else m.run(slot,kind)
         result = c.execute("SELECT status,note FROM rounds WHERE id=?", (rid,)).fetchone()
         status, note = result if result else ("invalid", "round record missing")
         record_slot(c, meta, table, interval, slot, status, note, network=wifi, rid=rid)
     except Exception as e:
-        row = c.execute("SELECT id FROM rounds WHERE slot=? AND kind=? ORDER BY id DESC LIMIT 1", (slot,kind)).fetchone()
-        record_slot(c, meta, table, interval, slot, "interrupted" if m.stopped() else "invalid",
-                    type(e).__name__, network=wifi, rid=row[0] if row else None)
+        row = c.execute("SELECT id,status,note FROM rounds WHERE slot=? AND kind=? ORDER BY id DESC LIMIT 1", (slot,kind)).fetchone()
+        # A post-commit error must not overwrite a durable successful round.
+        if row and row[1] in ("complete","budget_exhausted"):
+            record_slot(c,meta,table,interval,slot,row[1],row[2],network=wifi,rid=row[0])
+        else:
+            record_slot(c,meta,table,interval,slot,"interrupted" if m.stopped() else "invalid",
+                        type(e).__name__,network=wifi,rid=row[0] if row else None)
         # Do not log arbitrary exceptions with credentials or paths.
-        with (m.ROOT/"monitor-error.log").open("a") as f:
-            f.write(m.utc()+" "+type(e).__name__+"\n")
+        m.safe_note(type(e).__name__)
 
 
 def run():
@@ -108,24 +134,26 @@ def run():
         raise RuntimeError("configured campaign Wi-Fi changed")
     with contextlib.closing(m.db()) as c:
         recover_interrupted(c)
-        m.report(c)
+        m.safe_report(c)
+        blocked_by=None
         while not m.stopped():
             now = m.now_utc().timestamp()
             due = []
             for table, interval, planned, kind in schedules(meta):
-                slot = next_slot(c, meta, table, interval, planned, now)
+                slot = next_slot(c, meta, table, interval, planned, now, blocked_by=blocked_by)
                 if slot is not None:
                     due.append((table,interval,slot,kind))
+            blocked_by=None
             if now >= meta["deadline_utc_epoch"]:
                 meta.update(state="complete",completed_utc=m.utc())
                 m.atomic_json(m.CAMPAIGN,meta)
-                m.report(c)
+                m.safe_report(c,export_samples=True)
                 return
             if due:
-                # If both cadences are due, run the priority site round once, then
-                # recalculate time: an expired download slot is marked missed.
-                execute_slot(c, meta, *due[0])
-                m.report(c)
+                selected,end=choose_due(meta,due,now)
+                execute_slot(c,meta,*selected,window_end=end)
+                blocked_by=f"{selected[3]} slot {selected[2]}"
+                m.safe_report(c)
                 continue
             # Short interruptible sleep. Slots stay aligned to their original anchor.
             wait_until = [meta["deadline_utc_epoch"]]
@@ -135,7 +163,7 @@ def run():
             m.STOP_EVENT.wait(min(5,max(.05,min(wait_until)-now)))
         # Service TERM preserves the original campaign for restart; user stop is
         # persisted by JobStore/worker rather than extending or completing it.
-        m.report(c)
+        m.safe_report(c,export_samples=True)
 
 
 if __name__ == "__main__":

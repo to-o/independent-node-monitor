@@ -26,6 +26,8 @@ class StoreTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         jobs.atomic_json(self.root / "nodes.json", SYNTHETIC)
         self.store = jobs.JobStore(self.root)
+        self._template()
+        jobs.refresh_runtime_version(self.root)
 
     def test_create_default_and_select_without_copying_credentials(self):
         job = self.store.create({})
@@ -78,8 +80,23 @@ class StoreTests(unittest.TestCase):
             fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
             with os.fdopen(fd,"w") as f:f.write(content)
 
+    def test_worker_publishes_version_while_baseline_is_running(self):
+        (self.root/".runtime-version.json").unlink()
+        with self.assertRaisesRegex(ValueError,"尚未就绪"):
+            self.store.create({})
+        jobs.atomic_json(self.root/"campaign.json",{"state":"running"})
+        worker=jobs.Worker(self.store,poll=0)
+        def step():
+            version=jobs.read_json(self.root/".runtime-version.json")
+            self.assertEqual(set(version),{"version"})
+            self.assertEqual(self.store.create({})["template_version"],version["version"])
+            worker.request_shutdown()
+            return False
+        with mock.patch.object(worker,"step",side_effect=step):
+            worker.run()
+
     def test_worker_waits_for_baseline_then_ports_then_creates_snapshot(self):
-        job=self.store.create({"node_ids":["node-b"]});self._template()
+        job=self.store.create({"node_ids":["node-b"]})
         worker=jobs.Worker(self.store)
         jobs.atomic_json(self.root/"campaign.json",{"state":"running"})
         with mock.patch.object(jobs,"ports_available") as ports, mock.patch.object(worker,"_child") as child:
@@ -101,7 +118,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get(job["id"])["status"],"completed")
 
     def test_worker_refuses_changed_inventory_and_stop_during_preparation(self):
-        self._template();job=self.store.create({})
+        job=self.store.create({})
         rows=SYNTHETIC[:-1]
         jobs.atomic_json(self.root/"nodes.json",rows)
         with mock.patch.object(jobs,"ports_available",return_value=True), mock.patch.object(jobs.Worker,"_child") as child:
@@ -112,6 +129,20 @@ class StoreTests(unittest.TestCase):
         self.store.stop(job["id"])
         with mock.patch.object(jobs.Worker,"_child") as child:
             self.assertFalse(jobs.Worker(self.store).step());child.assert_not_called()
+
+    def test_same_named_runtime_replacement_invalidates_queued_job(self):
+        job = self.store.create({})
+        path = self.root / "core" / "config.yaml"
+        path.write_text("CHANGED SYNTHETIC TEMPLATE")
+        with self.assertRaisesRegex(ValueError, "runtime changed"):
+            jobs.prepare_job(self.store, job)
+        current = self.store.create({})
+        self.assertNotEqual(job["template_version"], current["template_version"])
+        self.assertEqual(jobs.prepare_job(self.store, current), SYNTHETIC)
+        snapshot = self.store.job_path(current["id"]) / "core" / "config.yaml"
+        snapshot.write_text("ALTERED SYNTHETIC SNAPSHOT")
+        with self.assertRaisesRegex(ValueError, "snapshot changed"):
+            jobs.prepare_job(self.store, current)
 
     def test_stop_snapshot_reconciles_running_rows(self):
         job=self.store.create({})
@@ -128,7 +159,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(jobs.read_json(path/"campaign.json")["state"],"stopped")
 
     def test_service_shutdown_keeps_running_job_and_reuses_snapshot(self):
-        self._template();job=self.store.create({})
+        job=self.store.create({})
         worker=jobs.Worker(self.store)
         with mock.patch.object(jobs,"ports_available",return_value=True):
             def child(record):
@@ -178,6 +209,35 @@ class SchedulerTests(unittest.TestCase):
             self.assertIsNone(self.sup.next_slot(c,meta,"slots",600,144,anchor+1900))
             self.assertIsNotNone(c.execute("SELECT actual_utc FROM slots WHERE slot=3").fetchone()[0])
 
+    def test_download_gets_a_window_without_overlapping_sites(self):
+        meta=self.sup.make_campaign()
+        anchor=meta["anchor_utc_epoch"]
+        due=[("slots",600,0,"sites"),("download_slots",1800,0,"download")]
+        chosen,end=self.sup.choose_due(meta,due,anchor)
+        self.assertEqual(chosen,due[1])
+        self.assertEqual(end,anchor+300)
+        chosen,end=self.sup.choose_due(meta,due[:1],anchor+240)
+        self.assertEqual(chosen,due[0])
+        self.assertEqual(end,anchor+600)
+        chosen,end=self.sup.choose_due(meta,[("slots",600,2,"sites")],anchor+1200)
+        self.assertEqual(end,anchor+1800)
+        with contextlib.closing(self.m.db()) as c:
+            self.sup.next_slot(c,meta,"download_slots",1800,48,anchor+1800,
+                               blocked_by="sites slot 2")
+            self.assertEqual(c.execute("SELECT status,note FROM download_slots WHERE slot=0").fetchone(),
+                             ("missed","blocked by sites slot 2"))
+
+    def test_committed_round_survives_later_exception(self):
+        meta=self.sup.make_campaign()
+        with contextlib.closing(self.m.db()) as c, mock.patch.object(self.m,"wifi_ready",return_value={"device":"wlo1"}):
+            def run(*args,**kwargs):
+                c.execute("INSERT INTO rounds(id,start,status,slot,kind,note) VALUES(1,?,'complete',0,'sites','2/6')",(self.m.utc(),))
+                c.commit()
+                raise OSError("simulated cleanup failure")
+            with mock.patch.object(self.m,"run",side_effect=run):
+                self.sup.execute_slot(c,meta,"slots",600,0,"sites")
+            self.assertEqual(c.execute("SELECT status,round_id FROM slots").fetchone(),("complete",1))
+
     def test_wifi_absence_does_not_call_probe(self):
         meta=self.sup.make_campaign()
         with contextlib.closing(self.m.db()) as c, mock.patch.object(self.m,"wifi_ready",return_value=None), mock.patch.object(self.m,"run") as run:
@@ -195,6 +255,30 @@ class SchedulerTests(unittest.TestCase):
             self.assertEqual([n["id"] for n in self.m.download_candidates(c)],["node-a"])
         with contextlib.closing(self.m.db()) as c, mock.patch.object(self.m,"DAILY_BUDGET",3*jobs.MIB):
             self.assertEqual(self.m.download_candidates(c),[])
+
+    def test_download_initial_coverage_then_cross_window_shortlist(self):
+        import quality
+        now=dt.datetime(2027,1,1,tzinfo=dt.timezone.utc)
+        recent=(now-dt.timedelta(minutes=30)).isoformat()
+        old=(now-dt.timedelta(hours=2)).isoformat()
+        ranks=[{"id":n["id"],"rounds":5,"score":100-i} for i,n in enumerate(SYNTHETIC)]
+        with contextlib.closing(self.m.db()) as c, \
+             mock.patch.object(self.m,"now_utc",return_value=now), \
+             mock.patch.object(quality,"rank",return_value=ranks):
+            rid=c.execute("INSERT INTO rounds(start,status,kind) VALUES(?,'complete','download')",(old,)).lastrowid
+            def reserve(n,stamp):
+                self.m.save(c,rid,[(n["id"],"download",stamp,"reserved",0,0,None,0,None,
+                                    int(jobs.MIB*n["factor"]),None,None,None,stamp)])
+            reserve(SYNTHETIC[0],recent)
+            reserve(SYNTHETIC[1],recent)
+            selected,reason=self.m.download_selection(c)
+            self.assertEqual([n["id"] for n in selected],["node-c"])
+            reserve(SYNTHETIC[2],old)
+            selected,reason=self.m.download_selection(c)
+            self.assertEqual(reason,"candidate_retest")
+            self.assertEqual([n["id"] for n in selected],["node-c"])
+            reserve(SYNTHETIC[2],recent)
+            self.assertEqual(self.m.download_selection(c),([],"candidate_retest"))
 
     def test_budget_exhaustion_still_schedules_endpoint_metrics(self):
         # Inject the endpoint module to isolate the scheduler contract.

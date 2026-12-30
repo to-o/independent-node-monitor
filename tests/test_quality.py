@@ -81,10 +81,13 @@ class QualityTests(unittest.TestCase):
         parts=a["score_components"]
         self.assertEqual(sum(p["weight"] for p in parts),100)
         self.assertAlmostEqual(sum(p["contribution"] or 0 for p in parts),a["raw_score"],delta=.05)
-        missing=next(p for p in parts if p["key"]=="throughput_stability")
-        self.assertIsNone(missing["value"])
-        self.assertFalse(missing["available"])
-        self.assertAlmostEqual(a["score"],a["raw_score"]*(.70+.003*a["confidence_pct"]),delta=.03)
+        self.assertEqual({p["key"]:p["weight"] for p in parts}, {"dual_reliability":70,"fast_success":30})
+        self.assertIsNone(a["download_volatility_pct"])
+        self.assertEqual(a["score"],a["raw_score"])
+        self.assertEqual(a["score"],100)
+        self.assertIsNone(b["score"])
+        self.assertEqual((a["elapsed_slots"],a["elapsed_coverage_pct"]),(2,50))
+        self.assertEqual(a["schedule_progress_pct"],1.39)
 
     def test_single_site_does_not_fabricate_second_site(self):
         self.round(1,0)
@@ -99,7 +102,7 @@ class QualityTests(unittest.TestCase):
         self.assertIsNone(a["both_ok"])
         self.assertEqual(a["failure_pct"],50)
         self.assertEqual(a["max_failure_streak"],1)
-        self.assertEqual(next(c["weight"] for c in a["score_components"] if c["key"]=="google_reliability"),55)
+        self.assertEqual(next(c["weight"] for c in a["score_components"] if c["key"]=="google_reliability"),70)
 
     def test_failure_streak_breaks_on_unobserved_gap(self):
         self.round(1,0);self.pair(1,"a","timeout")
@@ -146,7 +149,9 @@ class QualityTests(unittest.TestCase):
         self.assertFalse(a["provisional"])
         self.assertTrue(b["provisional"])
         self.assertGreater(a["confidence_pct"],b["confidence_pct"])
-        self.assertGreater(a["score"],b["score"])
+        self.assertEqual(a["score"],b["score"])
+        self.assertEqual((a["evidence_level"], b["evidence_level"]),("sufficient","provisional"))
+        self.assertEqual(q.rank(self.db,NODES,24)[0]["id"],"a")
         self.assertEqual(a["planned_coverage_pct"],100)
 
     def test_duplicate_slot_and_explicit_invalid_slot(self):
@@ -155,6 +160,20 @@ class QualityTests(unittest.TestCase):
         self.round(3,1,slot_status="invalid");self.pair(3,"a","timeout")
         a=self.rank(2)["a"]
         self.assertEqual((a["rounds"],a["both_pct"]),(1,100))
+
+    def test_explicit_invalid_retry_does_not_resurrect_old_complete_round(self):
+        self.round(1,0);self.pair(1,"a")
+        self.round(2,0,"invalid");self.pair(2,"a","timeout","timeout")
+        a=self.rank(3)["a"]
+        self.assertEqual(a["rounds"],0)
+        self.assertIsNone(a["score"])
+
+    def test_latest_failure_streak_unknown_after_invalid_terminal_slot(self):
+        self.round(1,0);self.pair(1,"a","timeout","timeout")
+        self.round(2,1,"invalid");self.pair(2,"a")
+        a=self.rank(3)["a"]
+        self.assertEqual(a["max_failure_streak"],1)
+        self.assertIsNone(a["latest_failure_streak"])
 
     def test_download_only_is_not_website_quality(self):
         for rid,speed in enumerate((10,20,30),1):
@@ -183,7 +202,9 @@ class QualityTests(unittest.TestCase):
         self.conn.executemany("INSERT INTO endpoint_probes VALUES(?,?,?,?,?,?,?,?,?)",entries)
         a=self.rank(4)["a"]
         self.assertEqual(a["icmp_samples"],2)
-        self.assertEqual(a["icmp_loss_pct"],16.67)
+        self.assertEqual(a["icmp_loss_pct"],44.44)
+        self.assertEqual((a["icmp_tx"],a["icmp_rx"],a["icmp_measured_samples"]),(9,5,3))
+        self.assertFalse(a["icmp_all_no_reply"])
         self.assertEqual(a["icmp_rtt_avg_ms"],16.8)
         self.assertEqual(a["icmp_jitter_ms"],3)
         self.assertEqual(a["icmp_no_reply_samples"],1)
@@ -224,14 +245,105 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(a["coverage_pct"],100)
         self.assertIsNone(a["planned_coverage_pct"])
 
-    def test_no_reply_only_leaves_icmp_loss_unknown(self):
+    def test_no_reply_only_has_known_nonresponse_and_no_rtt(self):
         self.round(1,0);self.pair(1,"a")
         self.conn.execute("INSERT INTO endpoint_probes VALUES(?,?,?,?,?,?,?,?,?)",
                           (1,"a","2026-01-01T00:00:00+00:00","no_reply",3,0,100,None,None))
         a=self.rank(1)["a"]
         self.assertEqual(a["icmp_no_reply_samples"],1)
-        self.assertIsNone(a["icmp_loss_pct"])
+        self.assertEqual(a["icmp_loss_pct"],100)
+        self.assertEqual((a["icmp_tx"],a["icmp_rx"]),(3,0))
+        self.assertTrue(a["icmp_all_no_reply"])
+        self.assertIsNone(a["icmp_rtt_avg_ms"])
         self.assertEqual(a["icmp_samples"],0)
+        self.assertIn("可能禁 ping",a["metrics"]["icmp"]["note"])
+
+    def test_v2_fast_threshold_complete_pair_and_actual_coverage(self):
+        for rid in range(1,11):
+            stamp=f"2026-01-01T{rid:02d}:00:00+00:00"
+            self.round(rid,rid-1,stamp=stamp)
+            self.sample(rid,"a","google",total=2000,stamp=stamp)
+            self.sample(rid,"a","openai",status="forbidden_or_region" if rid==10 else "ok",
+                        total=2001 if rid==9 else 100,stamp=stamp)
+        self.round(11,10,"running");self.pair(11,"a","timeout","timeout")
+        self.round(12,11,"invalid");self.pair(12,"a","timeout","timeout")
+        self.round(13,0,kind="download");self.sample(13,"a","download",status="timeout")
+        self.round(14,1,kind="download");self.sample(14,"a","download",speed=100)
+        self.round(15,2,kind="download");self.sample(15,"a","download",speed=120)
+        self.conn.commit()
+        a=q.rank(self.db,NODES,144,elapsed_slots=20)[0]
+        self.assertEqual(a["score_version"],2)
+        self.assertEqual((a["selected_success_pct"],a["fast_success_pct"],a["score"]),(90,80,87))
+        self.assertEqual(a["elapsed_coverage_pct"],50)
+        self.assertEqual(a["elapsed_slots"],20)
+        self.assertEqual(a["schedule_progress_pct"],13.89)
+        self.assertEqual(a["score"],q.rank(self.db,NODES,24)[0]["score"])
+        self.assertEqual((a["download_attempts"],a["download_samples"],a["download_mbps_median"]),(3,2,110))
+        self.assertIsNone(a["download_volatility_pct"])
+        self.assertEqual(a["download_state"],"reference")
+        detail=q.detail(self.db,"a",144,node_meta=NODES[0],elapsed_slots=20)
+        self.assertEqual(detail["score"],a["score"])
+        self.assertEqual(sum(h["rounds"] for h in detail["hourly"]),10)
+        self.assertEqual(detail["hourly"][9]["rounds"],1)
+        self.assertEqual(detail["hourly"][18]["ok"],0)
+        self.assertEqual(detail["hourly_timezone"],"UTC+08:00")
+        self.assertEqual(sum(r["included_in_score"] for r in detail["samples"]),20)
+        self.assertIn(dict(site="openai",status="forbidden_or_region",count=1),detail["failures"])
+        self.assertEqual(q.details(self.db,NODES,144,elapsed_slots=20)[0],detail)
+        self.assertFalse(a["metrics"]["google"]["total"]["p95_reliable"])
+        self.assertFalse(a["metrics"]["google"]["total"]["p99_reliable"])
+
+    def test_missing_latency_not_scored_but_status_remains(self):
+        self.round(1,0);self.pair(1,"a")
+        self.conn.execute("UPDATE samples SET ms=NULL WHERE round_id=1 AND node='a' AND site='openai'")
+        self.round(2,1);self.pair(2,"a","timeout","ok")
+        self.conn.execute("UPDATE samples SET ms=NULL WHERE round_id=2 AND node='a' AND site='google'")
+        a=self.rank(2)["a"]
+        self.assertEqual((a["rounds"],a["both_pct"],a["scored_rounds"],a["score"]),(2,50,1,0))
+        d=q.detail(self.db,"a",2)
+        self.assertEqual([r["included_in_score"] for r in d["samples"]],[False,False,True,True])
+
+    def test_download_failure_not_zero_throughput_and_not_business_score(self):
+        self.round(1,0);self.pair(1,"a");self.pair(1,"b")
+        self.round(2,0,kind="download");self.sample(2,"a","download","timeout")
+        a,b=self.rank(151)["a"],self.rank(151)["b"]
+        self.assertEqual(a["score"],b["score"])
+        self.assertEqual(a["download_state"],"no_success")
+        self.assertEqual(a["download_success_pct"],0)
+        self.assertIsNone(a["download_mbps_median"])
+        self.assertEqual(b["download_state"],"not_measured")
+        self.assertIsNone(b["download_success_pct"])
+
+    def test_elapsed_slot_count_wall_clock_boundary(self):
+        meta=dict(anchor_utc_epoch=1000,deadline_utc_epoch=2500,interval_seconds=600,planned_slots=3)
+        self.assertEqual([q.elapsed_slot_count(meta,t) for t in (999,1000,1599,1600,2499,2500,2600)],
+                         [0,0,0,1,2,3,3])
+        self.assertIsNone(q.elapsed_slot_count({},2000))
+
+    def test_diagnostics_optional_and_safe_fields_only(self):
+        self.conn.executescript("""
+            CREATE TABLE local_baseline(round_id INTEGER,stamp TEXT,status TEXT,signal_pct REAL,
+                 gateway_status TEXT,gateway_tx INTEGER,gateway_rx INTEGER,private_ssid TEXT);
+            CREATE TABLE node_dns(round_id INTEGER,node TEXT,stamp TEXT,status TEXT,dns_ms REAL,
+                 attempts INTEGER,address_count INTEGER,secret_endpoint TEXT);
+        """)
+        self.round(1,0);self.pair(1,"a")
+        self.round(2,1);self.pair(2,"a")
+        self.round(3,2,"invalid");self.pair(3,"a","timeout","timeout")
+        stamp="2026-01-01T00:00:00+00:00"
+        self.conn.execute("INSERT INTO local_baseline VALUES(1,?,'ok',80,'ok',3,3,'PRIVATE_SSID')",(stamp,))
+        self.conn.executemany("INSERT INTO node_dns VALUES(?,?,?,?,?,?,?,?)",[
+            (1,"a",stamp,"ok",40,1,2,"PRIVATE_ENDPOINT"),
+            (2,"a",stamp,"literal_ip",None,0,1,"PRIVATE_ENDPOINT"),
+            (3,"a",stamp,"timeout",3000,1,0,"PRIVATE_ENDPOINT")])
+        self.conn.commit()
+        d=q.detail(self.db,"a",3)
+        self.assertEqual((len(d["local_baseline"]),len(d["node_dns"])),(1,3))
+        self.assertEqual(d["metrics"]["dns"]["success_pct"],100)
+        self.assertEqual(d["metrics"]["dns"]["attempts"],1)
+        self.assertFalse(d["node_dns"][-1]["valid_round"])
+        self.assertNotIn("PRIVATE_SSID",json.dumps(d))
+        self.assertNotIn("PRIVATE_ENDPOINT",json.dumps(d))
 
     def test_old_database_without_optional_columns(self):
         path=Path(self.temp.name,"legacy.sqlite3")

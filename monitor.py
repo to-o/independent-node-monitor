@@ -1,4 +1,4 @@
-import concurrent.futures as cf, csv, datetime as dt, hashlib, http.client, json, math, os, pathlib, random, re, socket, sqlite3, ssl, statistics, subprocess, sys, threading, time, traceback
+import concurrent.futures as cf, csv, datetime as dt, hashlib, http.client, json, math, os, pathlib, random, re, socket, sqlite3, ssl, statistics, subprocess, sys, tempfile, threading, time, traceback
 ROOT=pathlib.Path(os.environ.get('NODE_MONITOR_STATE',pathlib.Path(__file__).resolve().parent)).expanduser().resolve()
 WIFI_INTERFACE=os.environ.get('NODE_MONITOR_INTERFACE','wlo1')
 WIFI_PROFILE=os.environ.get('NODE_MONITOR_WIFI_PROFILE','')
@@ -13,6 +13,11 @@ creating=0x08000000 if os.name=='nt' else 0
 THROTTLE=threading.Lock(); NEXT=0.0
 STOP_EVENT=threading.Event()
 ROUND_ABORT=threading.Event()
+ROUND_DEADLINE=None
+# Leave room for a bounded in-flight probe and cleanup before a slot boundary.
+PROBE_WINDOW=30
+def has_window(seconds=0):
+ return ROUND_DEADLINE is None or time.monotonic()+seconds<ROUND_DEADLINE
 def stopped(): return STOP_EVENT.is_set()
 def cancelled(): return stopped() or ROUND_ABORT.is_set()
 
@@ -62,10 +67,22 @@ def read_capped(response, cap, deadline):
   data.extend(chunk)
  return bytes(data)
 def probe(node,site):
- paced();host,path={'google':('www.google.com','/generate_204'),'openai':('api.openai.com','/v1/models'),'download':('speed.cloudflare.com','/__down?bytes='+str(SPEED_BYTES))}[site]; start=time.monotonic(); status='network_error'; code=0; size=0; ttfb=None; mbps=None; c=None; connect_ms=None; body_ms=None; body_start=None; error_kind=None
+ if cancelled() or campaign_expired() or not has_window(PROBE_WINDOW):return None
+ paced()
+ if cancelled() or campaign_expired() or not has_window(PROBE_WINDOW):return None
+ host,path={'google':('www.google.com','/generate_204'),'openai':('api.openai.com','/v1/models'),'download':('speed.cloudflare.com','/__down?bytes='+str(SPEED_BYTES))}[site]; start=time.monotonic(); status='network_error'; code=0; size=0; ttfb=None; mbps=None; c=None; connect_ms=None; body_ms=None; body_start=None; error_kind=None
+ timed_out=threading.Event();timer=None;active_sock=None
+ def expire():
+  timed_out.set()
+  sock=active_sock or getattr(c,'sock',None)
+  if sock is not None:
+   try:sock.shutdown(socket.SHUT_RDWR)
+   except (OSError,AttributeError):pass
  try:
   if cancelled() or campaign_expired(): raise TimeoutError('campaign deadline, network change or stop request')
-  c=http.client.HTTPSConnection('127.0.0.1',node['port'],timeout=8,context=TLS);c.set_tunnel(host,443);c.connect();connect_ms=round((time.monotonic()-start)*1000,1);c.request('GET',path,headers={'Host':host,'User-Agent':'IndependentNodeMonitor/1.0','Accept-Encoding':'identity','Connection':'close','Cache-Control':'no-cache'});r=c.getresponse();code=r.status;ttfb=round((time.monotonic()-start)*1000,1);body_start=time.monotonic()
+  c=http.client.HTTPSConnection('127.0.0.1',node['port'],timeout=8,context=TLS);c.set_tunnel(host,443)
+  # Bound slow CONNECT/HTTP headers as well as body reads. TLS/connect also retain socket timeouts.
+  timer=threading.Timer(25,expire);timer.daemon=True;timer.start();c.connect();active_sock=getattr(c,'sock',None);connect_ms=round((time.monotonic()-start)*1000,1);c.request('GET',path,headers={'Host':host,'User-Agent':'IndependentNodeMonitor/1.0','Accept-Encoding':'identity','Connection':'close','Cache-Control':'no-cache'});r=c.getresponse();code=r.status;ttfb=round((time.monotonic()-start)*1000,1);body_start=time.monotonic()
   if site=='download':
    if code!=200: status='http_'+str(code)
    elif r.getheader('Content-Encoding','identity').lower() not in ('identity',''): status='encoded_body'
@@ -99,7 +116,9 @@ def probe(node,site):
  except ssl.SSLError as e:status='tls_error';error_kind=str(getattr(e,'reason',None) or type(e).__name__)
  except (OSError,http.client.HTTPException) as e:status='network_error';error_kind=type(e).__name__+':'+str(getattr(e,'winerror',None) or getattr(e,'errno',None) or '')
  finally:
+  if timer:timer.cancel()
   if c:c.close()
+ if timed_out.is_set():status='timeout';error_kind='probe_deadline';mbps=None
  elapsed=round((time.monotonic()-start)*1000,1);body_ms=round((time.monotonic()-body_start)*1000,1) if body_start else None;return (node['id'],site,utc(),status,code,elapsed,ttfb,size,mbps,math.ceil(SPEED_BYTES*node['factor']) if site=='download' else 0,connect_ms,body_ms,error_kind,raw_utc())
 
 def save(c,rid,rows):
@@ -112,6 +131,7 @@ def wilson(k,n):
  if not n:return 0
  p=k/n;z=1.96;return (p+z*z/(2*n)-z*math.sqrt((p*(1-p)+z*z/(4*n))/n))/(1+z*z/n)
 def ranking(c,hours=24):
+ # Historical legacy-only download selection; all public reports use quality.rank.
  cutoff=(now_utc()-dt.timedelta(hours=hours)).isoformat(timespec='seconds');results=[]
  meta=json.loads(CAMPAIGN.read_text()) if CAMPAIGN.exists() else None
  if meta:cutoff=dt.datetime.fromtimestamp(meta['anchor_utc_epoch'],dt.timezone.utc).isoformat(timespec='seconds')
@@ -139,31 +159,72 @@ def ranking(c,hours=24):
   coverage=round(100*total/expected,2) if expected else None
   results.append({'node':n['name'],'id':n['id'],'factor':n['factor'],'rounds':total,'both_ok':both,'both_pct':round(100*both/total,2) if total else None,'google_pct':round(100*g/total,2) if total and 'google' in SITES else None,'openai_pct':round(100*o/total,2) if total and 'openai' in SITES else None,'wilson':round(wilson(both,total),4),'google_p50_ms':percentile(gg,.5),'google_p95_ms':percentile(gg,.95),'openai_p50_ms':percentile(oo,.5),'openai_p95_ms':percentile(oo,.95),'max_failure_streak':worst,'latest_failure_streak':streak,'download_samples':len(sp),'download_attempts':download_attempts,'download_mbps_median':round(statistics.median(sp),2) if sp else None,'sample_hours':round(span,2),'expected_rounds':expected,'planned_rounds':planned,'coverage_pct':coverage,'provisional':total<20 or span<12 or (coverage is not None and coverage<90)})
  return sorted(results,key=lambda x:(-x['wilson'],x['max_failure_streak'],x['latest_failure_streak'],sum((x[s+'_p95_ms'] or 99999) for s in SITES),-(x['download_mbps_median'] or 0),x['factor']))
+def atomic_output(path, write, *, csv_output=False):
+ # Unique sibling temp files permit an on-demand export while the worker
+ # writes its own summary. os.replace never exposes a half-written file.
+ fd,tmp=tempfile.mkstemp(prefix='.'+path.name+'-',dir=path.parent)
+ try:
+  with os.fdopen(fd,'w',encoding='utf-8-sig' if csv_output else 'utf-8',newline='' if csv_output else None) as f:
+   write(f)
+  os.replace(tmp,path)
+ finally:
+  pathlib.Path(tmp).unlink(missing_ok=True)
+
 def atomic_json(path,obj):
- temp=path.with_suffix('.tmp');temp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8');temp.replace(path)
+ atomic_output(path,lambda f:json.dump(obj,f,ensure_ascii=False,indent=2,allow_nan=False))
 def csv_safe(value):
  if isinstance(value,str) and value.lstrip().startswith(('=','+','-','@','\t','\r','\n')):return "'"+value
  return value
 def budget_spent(c):
  if JOB_CONFIG:return c.execute("SELECT coalesce(sum(weighted),0) FROM samples WHERE site='download'").fetchone()[0]
  return c.execute("SELECT coalesce(sum(weighted),0) FROM samples WHERE site='download' AND stamp>=?",((now_utc()-dt.timedelta(hours=24)).isoformat(timespec='seconds'),)).fetchone()[0]
-def report(c):
- ranks=ranking(c);long=ranking(c,168) if not JOB_CONFIG else None;counts=dict(c.execute('SELECT status,count(*) FROM rounds GROUP BY status'));last=c.execute('SELECT id,start,end,status,note FROM rounds ORDER BY id DESC LIMIT 1').fetchone();spent=budget_spent(c)
- summary={'generated':utc(),'campaign':json.loads(CAMPAIGN.read_text()) if CAMPAIGN.exists() else None,'slots':dict(c.execute('SELECT status,count(*) FROM slots GROUP BY status')),'download_slots':dict(c.execute('SELECT status,count(*) FROM download_slots GROUP BY status')),'round_counts':counts,'last_round':last,'nodes':len(NODES),'daily_reserved_weighted_mib':round(spent/1048576,2),'daily_weighted_limit_mib':DAILY_BUDGET/1048576,'top24h':ranks[:12],'ranking':ranks}
+def safe_note(message):
+ # Diagnostic/derived-output failure must not invalidate a measurement.
+ try:
+  with (ROOT/'monitor-error.log').open('a') as log:log.write(utc()+' '+message+'\n')
+ except Exception:pass
+
+def report(c, *, export_samples=False):
+ """Derived reports share the Web/API rank rules. SQLite remains authoritative."""
+ import quality
+ meta=json.loads(CAMPAIGN.read_text()) if CAMPAIGN.exists() else None
+ now=now_utc().timestamp()
+ if meta and meta.get('state')=='stopped':
+  try:now=dt.datetime.fromisoformat(meta['stopped_utc']).timestamp()
+  except (KeyError,ValueError,TypeError):now=None
+ elapsed=quality.elapsed_slot_count(meta,now)
+ ranks=quality.rank(DB,NODES,meta.get('planned_slots') if meta else None,sites=SITES,elapsed_slots=elapsed)
+ counts=dict(c.execute('SELECT status,count(*) FROM rounds GROUP BY status'));last=c.execute('SELECT id,start,end,status,note FROM rounds ORDER BY id DESC LIMIT 1').fetchone();spent=budget_spent(c)
+ job_id=ROOT.name if JOB_CONFIG else 'baseline'
+ template_version=None
+ if JOB_CONFIG:
+  try:template_version=json.loads((ROOT/'job.json').read_text()).get('template_version')
+  except (OSError,ValueError,TypeError,AttributeError):pass
+ summary={'generated':utc(),'job_id':job_id,'score_version':quality.SCORE_VERSION,'template_version':template_version,'campaign':meta,'slots':dict(c.execute('SELECT status,count(*) FROM slots GROUP BY status')),'download_slots':dict(c.execute('SELECT status,count(*) FROM download_slots GROUP BY status')),'round_counts':counts,'last_round':last,'nodes':len(NODES),'ranking':ranks}
  if JOB_CONFIG:summary.update(config=JOB_CONFIG,download_budget_scope='campaign',reserved_weighted_mib=round(spent/1048576,2),weighted_limit_mib=DAILY_BUDGET/1048576)
- else:summary['top7d']=long[:12]
+ else:summary.update(daily_reserved_weighted_mib=round(spent/1048576,2),daily_weighted_limit_mib=DAILY_BUDGET/1048576)
+ # Each output is replaced atomically; no unsupported rolling 7-day label.
  atomic_json(ROOT/'summary.json',summary)
- exports=[('rank-24h.csv',ranks)]
- if long is not None:exports.append(('rank-7d.csv',long))
- for label,table in exports:
-  p=ROOT/label;tmp=p.with_suffix('.tmp')
-  with tmp.open('w',encoding='utf-8-sig',newline='') as f:w=csv.DictWriter(f,fieldnames=list(table[0]));w.writeheader();w.writerows({k:csv_safe(v) for k,v in row.items()} for row in table)
-  tmp.replace(p)
- p=ROOT/'samples.csv';tmp=p.with_suffix('.tmp'); names={n['id']:n['name'] for n in NODES}
- with tmp.open('w',encoding='utf-8-sig',newline='') as f:
-  w=csv.writer(f); cur=c.execute('SELECT * FROM samples ORDER BY round_id,node,site'); w.writerow(['node_name']+[x[0] for x in cur.description])
-  for row in cur:w.writerow([csv_safe(names.get(row[1],row[1])),*(csv_safe(v) for v in row)])
- tmp.replace(p)
+ if ranks:
+  def write_rank(f):
+   w=csv.writer(f);w.writerow(('job_id',)+quality.RANK_COLUMNS)
+   for row in ranks:w.writerow([csv_safe(v) for v in [job_id]+[row.get(k) for k in quality.RANK_COLUMNS]])
+  atomic_output(ROOT/'rank.csv',write_rank,csv_output=True)
+  if not JOB_CONFIG and meta and meta.get('deadline_utc_epoch',0)-meta.get('anchor_utc_epoch',0)==86400:
+   # Preserve the genuine 24-hour legacy name only, without a second rank calculation.
+   atomic_output(ROOT/'rank-24h.csv',write_rank,csv_output=True)
+ if export_samples:
+  names={n['id']:n['name'] for n in NODES}
+  def write_samples(f):
+   w=csv.writer(f);cur=c.execute('SELECT * FROM samples ORDER BY round_id,node,site');w.writerow(['node_name']+[x[0] for x in cur.description])
+   for row in cur:w.writerow([csv_safe(names.get(row[1],row[1])),*(csv_safe(v) for v in row)])
+  atomic_output(ROOT/'samples.csv',write_samples,csv_output=True)
+
+def safe_report(c, *, export_samples=False):
+ try:report(c,export_samples=export_samples)
+ except Exception as exc:
+  safe_note('report '+type(exc).__name__)
+
 def ready(proc):
  for _ in range(50):
   if proc.poll() is not None:raise RuntimeError('sidecar exited')
@@ -172,17 +233,52 @@ def ready(proc):
   except OSError:time.sleep(.2)
  raise RuntimeError('sidecar not listening')
 
-def download_candidates(c):
- """Fair rotation by historical reservations, not success or speed."""
+def download_selection(c):
+ """Cover affordable nodes once, then retest promising nodes across windows.
+
+ Reservations (including interrupted attempts) are durable budget history.
+ If website evidence is too sparse, retain impartial least-sampled rotation.
+ """
  stats={row[0]:(row[1],row[2]) for row in c.execute("SELECT node,count(*),max(stamp) FROM samples WHERE site='download' GROUP BY node")}
- spent=budget_spent(c);selected=[]
- for n in sorted(NODES,key=lambda n:(*stats.get(n['id'],(0,'')),n['id'])):
-  weighted=math.ceil(SPEED_BYTES*n['factor'])
-  if spent+weighted>DAILY_BUDGET:continue
-  selected.append(n);spent+=weighted
-  if len(selected)>=JOB_CONFIG['download_nodes_per_round']:break
- return selected
-def run(slot=None,kind='legacy'):
+ spent=budget_spent(c);selected=[];limit=JOB_CONFIG['download_nodes_per_round']
+ ordered=sorted(NODES,key=lambda n:(*stats.get(n['id'],(0,'')),n['id']))
+ def affordable(n):return spent+math.ceil(SPEED_BYTES*n['factor'])<=DAILY_BUDGET
+ def add(n):
+  nonlocal spent
+  selected.append(n);spent+=math.ceil(SPEED_BYTES*n['factor'])
+ if not any(affordable(n) for n in ordered):return [],'budget_exhausted'
+ # Never prioritize a high-ranked node while an affordable node still has
+ # no reservation. The second stage can fill a remainder of a small batch.
+ for n in ordered:
+  if len(selected)>=limit:return selected,'initial_coverage'
+  if n['id'] not in stats and affordable(n):add(n)
+ if len(selected)>=limit:return selected,'initial_coverage'
+ pool=[n for n in ordered if n not in selected]
+ reason='fair_rotation'
+ try:
+  import quality
+  meta=json.loads(CAMPAIGN.read_text()) if CAMPAIGN.exists() else None
+  elapsed=quality.elapsed_slot_count(meta,now_utc().timestamp())
+  rows=quality.rank(DB,NODES,meta.get('planned_slots') if meta else None,sites=SITES,elapsed_slots=elapsed)
+  qualified=[r['id'] for r in rows if (r.get('rounds') or 0)>=3 and r.get('score') is not None]
+  if len(qualified)>=min(12,len(NODES)):
+   top=set(qualified[:12])
+   gap=max(3600,2*JOB_CONFIG['download_interval_minutes']*60)
+   cutoff=(now_utc()-dt.timedelta(seconds=gap)).isoformat(timespec='seconds')
+   pool=[n for n in pool if n['id'] in top and stats.get(n['id'],(0,''))[1]<=cutoff]
+   reason='candidate_retest'
+ except Exception as exc:safe_note('download shortlist '+type(exc).__name__)
+ for n in pool:
+  if len(selected)>=limit:break
+  if affordable(n):add(n)
+ return selected,reason
+
+def download_candidates(c):
+ return download_selection(c)[0]
+
+def run(slot=None,kind='legacy', *, window_end=None):
+ global ROUND_DEADLINE
+ ROUND_DEADLINE=(time.monotonic()+max(0,window_end-now_utc().timestamp())) if window_end is not None else None
  c=db();c.execute("UPDATE rounds SET status='interrupted',end=? WHERE status='running'",(utc(),));rid=c.execute("INSERT INTO rounds(start,status,slot,raw_utc,network,kind) VALUES(?,'running',?,?,?,?)",(utc(),slot,raw_utc(),json.dumps(wifi_ready()),kind)).lastrowid;c.commit();proc=None;watcher=None;watch_done=threading.Event();ROUND_ABORT.clear()
  try:
   initial=wifi_ready()
@@ -195,17 +291,31 @@ def run(slot=None,kind='legacy'):
      if wifi_ready()!=initial:
       ROUND_ABORT.set();return
    watcher=threading.Thread(target=watch,daemon=True);watcher.start()
+  # Local connection evidence is diagnostic only; it never decides the node result.
+  if kind in ('sites','legacy'):
+   try:
+    from diagnostics import collect_local_baseline
+    collect_local_baseline(DB,rid,WIFI_INTERFACE,deadline=ROUND_DEADLINE)
+   except Exception as exc:safe_note('local baseline '+type(exc).__name__)
   if kind=='download':
    try:
     from network_metrics import collect_endpoints
-    collect_endpoints(ROOT/'core/config.yaml',NODES,WIFI_INTERFACE,DB,rid)
-   except Exception as exc:
-    with (ROOT/'monitor-error.log').open('a') as log:log.write(utc()+' endpoint metrics '+type(exc).__name__+'\n')
+    args=(ROOT/'core/config.yaml',NODES,WIFI_INTERFACE,DB,rid)
+    if ROUND_DEADLINE is None:collect_endpoints(*args)
+    else:collect_endpoints(*args,deadline=ROUND_DEADLINE)
+   except Exception as exc:safe_note('endpoint metrics '+type(exc).__name__)
    if stopped() or campaign_expired():raise RuntimeError('deadline_or_stopped')
    if ROUND_ABORT.is_set() or wifi_ready()!=initial:raise RuntimeError('wifi_changed')
-  candidates=download_candidates(c) if kind=='download' else []
+  candidates,selection_reason=download_selection(c) if kind=='download' else ([],None)
   if kind=='download' and not candidates:
-   c.execute("UPDATE rounds SET status='budget_exhausted',end=?,note=? WHERE id=?",(utc(),'no affordable node reservation remains',rid));c.commit();report(c);return rid
+   status='budget_exhausted' if selection_reason=='budget_exhausted' else 'complete'
+   note='no affordable node reservation remains' if status=='budget_exhausted' else 'no shortlisted retest due or affordable; endpoint observations retained'
+   c.execute("UPDATE rounds SET status=?,end=?,note=? WHERE id=?",(status,utc(),note,rid));c.commit();return rid
+  if stopped():raise RuntimeError('stop_requested')
+  if ROUND_ABORT.is_set() or wifi_ready()!=initial or campaign_expired():raise RuntimeError('wifi_changed_or_deadline')
+  # Expired schedule windows are not artificial network failures.
+  if not has_window(PROBE_WINDOW):
+   c.execute("UPDATE rounds SET status='complete',end=?,note=? WHERE id=?",(utc(),'sampling window exhausted before HTTP; no synthetic attempts',rid));c.commit();return rid
   # Refuse collisions; never operate another process's sockets. The worker
   # checks all template listeners before entering a task.
   for n in NODES:
@@ -216,14 +326,23 @@ def run(slot=None,kind='legacy'):
    atomic_json(ROOT/'running.json',{'pid':os.getpid(),'core_pid':proc.pid,'round':rid,'start':utc()})
    if kind in ('sites','legacy'):
     shuffled=NODES.copy();random.shuffle(shuffled)
-    def both(n):return [probe(n,site) for site in SITES]
+    def both(n):return [row for site in SITES if (row:=probe(n,site)) is not None]
     with cf.ThreadPoolExecutor(max_workers=4) as pool:
-     for fut in cf.as_completed([pool.submit(both,n) for n in shuffled]):save(c,rid,fut.result())
+     for fut in cf.as_completed([pool.submit(both,n) for n in shuffled]):
+      rows=fut.result()
+      if rows:save(c,rid,rows)
+    # The endpoint-DNS observations do not occupy the website probe's reserved
+    # capacity. Sample them only when the remaining window allows it.
+    if has_window(8):
+     try:
+      from diagnostics import collect_node_dns
+      collect_node_dns(ROOT/'core/config.yaml',NODES,WIFI_INTERFACE,DB,rid,deadline=ROUND_DEADLINE)
+     except Exception as exc:safe_note('node DNS '+type(exc).__name__)
    if kind=='legacy':
     # Preserve original baseline rotation and rolling budget for legacy entry point.
     ranks=ranking(c);today=(now_utc()-dt.timedelta(hours=24)).isoformat(timespec='seconds');seen={x[0] for x in c.execute("SELECT node FROM samples WHERE site='download' AND stamp>=?",(today,))}
     lookup={n['id']:n for n in NODES};limit=8 if rid==1 else 2
-    campaign=json.loads(CAMPAIGN.read_text())
+    campaign=json.loads(CAMPAIGN.read_text()) if CAMPAIGN.exists() else {}
     period=int(campaign.get('legacy_download_interval_seconds',campaign.get('interval_seconds',600)))
     if period>0 and slot is not None and (slot*int(campaign.get('interval_seconds',600)))%period!=0:limit=0
     eligible=sorted((r for r in ranks if r['id'] not in seen),key=lambda r:(-r['wilson'],r['factor']))
@@ -235,22 +354,29 @@ def run(slot=None,kind='legacy'):
    else:limit=len(candidates)
    spent=budget_spent(c)
    for n in candidates:
-    if limit<=0 or campaign_expired() or cancelled():break
+    if limit<=0 or campaign_expired() or cancelled() or not has_window(PROBE_WINDOW+1):break
     if wifi_ready()!=initial:raise RuntimeError('wifi_changed')
     weighted=math.ceil(SPEED_BYTES*n['factor'])
     if spent+weighted>DAILY_BUDGET:continue
     # Reservation is durable before any bytes; crash/invalid round cannot refund it.
     save(c,rid,[(n['id'],'download',utc(),'reserved',0,0,None,0,None,weighted,None,None,None,raw_utc())]);spent+=weighted;limit-=1
-    save(c,rid,[probe(n,'download')])
+    row=probe(n,'download')
+    if row is not None:save(c,rid,[row])
    if stopped():raise RuntimeError('stop_requested')
    if ROUND_ABORT.is_set() or wifi_ready()!=initial or campaign_expired():raise RuntimeError('wifi_changed_or_deadline')
-   c.execute("UPDATE rounds SET status='complete',end=?,note=? WHERE id=?",(utc(),f'{kind}: {len(NODES)} fixed per-node listeners',rid));c.commit();report(c);return rid
+   count=c.execute("SELECT count(*) FROM samples WHERE round_id=? AND status!='reserved'",(rid,)).fetchone()[0]
+  target=len(NODES)*len(SITES) if kind in ('sites','legacy') else len(candidates)
+  if kind=='legacy':count=c.execute("SELECT count(*) FROM samples WHERE round_id=? AND site!='download'",(rid,)).fetchone()[0]
+  note=f'{kind}: {count}/{target} measurements'
+  if count<target:note+='; partial sampling window or reservation limit'
+  if selection_reason:note+='; '+selection_reason
+  c.execute("UPDATE rounds SET status='complete',end=?,note=? WHERE id=?",(utc(),note,rid));c.commit();return rid
  except Exception as e:
-  c.execute("UPDATE rounds SET status=?,note=?,end=? WHERE id=?",('interrupted' if stopped() else 'invalid',str(e)[:120] if isinstance(e,RuntimeError) else type(e).__name__,utc(),rid));c.commit();report(c);raise
+  c.execute("UPDATE rounds SET status=?,note=?,end=? WHERE id=?",('interrupted' if stopped() else 'invalid',str(e)[:120] if isinstance(e,RuntimeError) else type(e).__name__,utc(),rid));c.commit();raise
  finally:
   watch_done.set()
   if watcher:watcher.join(timeout=7)
-  ROUND_ABORT.clear()
+  ROUND_ABORT.clear();ROUND_DEADLINE=None
   if proc:
    proc.terminate()
    try:proc.wait(timeout=5)
@@ -259,9 +385,11 @@ def run(slot=None,kind='legacy'):
   c.close()
 if __name__=='__main__':
  if '--report' in sys.argv:
-  with db() as c:report(c)
+  with db() as c:report(c,export_samples=True)
  else:
-  try:run()
+  try:
+   run()
+   with db() as c:safe_report(c,export_samples=True)
   except Exception:
    with (ROOT/'monitor-error.log').open('a',encoding='utf-8') as f:f.write(utc()+' '+traceback.format_exc()+'\n')
    raise

@@ -18,3 +18,44 @@ fieldset{margin:0 0 18px;padding:15px 15px 12px;border:1px solid var(--line);bor
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 .table-foot-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end}.export-control{display:flex;align-items:center;gap:7px;font-size:12px}.export-control>select{border:1px solid var(--line);border-radius:7px;background:#fff;color:var(--ink);font:inherit;padding:8px 5px;max-width:135px;cursor:pointer}.export-control>select:focus-visible{outline:2px solid #278291;outline-offset:2px}
 @media(max-width:720px){.table-footer{align-items:flex-start;flex-direction:column}.table-foot-actions{width:100%;justify-content:flex-start}.table-foot-actions .button{padding:7px 9px}}
+
+/* Compact campaign and accessible evidence hierarchy. Keep the main ranking first. */
+.campaign{padding:18px 23px 15px}.campaign-intro{margin-bottom:9px}.campaign-intro .eyebrow{display:none}.campaign-intro h1{font-size:22px}
+.progress-section{margin:8px 0 10px}.progress-track{height:6px}.progress-notes{gap:5px}
+.next-schedule{display:flex;flex-wrap:wrap;gap:6px 20px;font-size:12px;font-variant-numeric:tabular-nums;color:var(--ink);line-height:1.6}
+.next-schedule b{color:var(--muted);font-weight:550;margin-right:4px}
+.campaign-settings{margin:9px 0 0}.campaign-settings summary{font-size:12px;color:var(--accent-dark);width:fit-content}
+.campaign-settings[open] .campaign-meta{margin-top:10px;gap:12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr))}
+.campaign-settings .campaign-meta>div{border-left:0;background:#f6f8fa;border-radius:7px;padding:7px 9px}
+.recommendation{margin:12px 0;padding:13px 20px;gap:12px}.recommendation .signal-logo{width:34px;height:34px}.recommendation .signal-logo svg{width:22px;height:22px}
+.ranking .section-head{padding:15px 22px}.metric-count{font-size:11px;color:var(--muted);white-space:nowrap;margin-left:6px;font-weight:400}
+.score.na{font-weight:500;color:var(--muted);font-size:15px}.score-sub{color:var(--muted)}.rank-row td{padding-top:10px;padding-bottom:10px}
+.diagnostic-group{padding:12px 14px;border:1px solid var(--line);border-radius:9px;color:var(--ink);margin:12px 0}
+.diagnostic-group>summary{color:var(--ink);font-weight:650;cursor:pointer}.diagnostic-group[open]>summary{margin-bottom:12px}.diagnostic-group h4{margin:12px 0 4px;font-size:13px}
+.site-stats b{white-space:normal;overflow-wrap:anywhere}.error-chips{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 10px}
+.error-chips span{background:var(--warn-bg);color:var(--warn);font-size:11px;padding:4px 7px;border-radius:6px}
+.hour-chart{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;margin:13px 0 8px}
+.hour-chart>div{min-width:0;text-align:center}.hour-chart small{font-variant-numeric:tabular-nums;font-size:9px;color:var(--muted)}
+.hour-bar{display:block;height:55px;border-radius:4px;background:linear-gradient(to top,#348264 0 var(--fast),#a8d2bd var(--fast) var(--reachable),#efc58f var(--reachable) 100%)}
+.hour-bar.no-hour{background:#edf1f4}
+@media(max-width:720px){
+ .topbar-inner{gap:2px 8px;padding-top:5px;min-height:58px}.brand small{display:none}.topbar nav{height:29px}
+ main{padding-top:9px}.campaign{padding:12px}.campaign-intro h1{font-size:18px}.campaign-intro{margin-bottom:6px;gap:5px}.campaign-intro p{margin-top:2px}
+ .progress-section{margin:7px 0}.progress-meta{font-size:12px;margin-bottom:4px}.progress-notes{font-size:10px;margin-top:4px}
+ .next-schedule{font-size:11px;gap:2px 11px}.campaign-settings{margin-top:5px}
+ .campaign-settings[open] .campaign-meta{grid-template-columns:1fr 1fr;gap:6px}.campaign-settings .campaign-meta>div{padding:6px}
+ .recommendation{padding:10px 12px;gap:8px;margin:9px 0}.recommendation .signal-logo{display:none}.recommendation .eyebrow{display:none}.recommendation h2{font-size:15px}.recommendation p{font-size:11px;margin-top:2px}.recommendation .button{margin-left:0;padding:6px 8px}
+ .ranking .section-head{padding:12px 12px 9px;gap:8px}.ranking .section-head p{font-size:11px;margin-top:2px}
+ .rank-row{padding:9px 9px;grid-template-columns:42px minmax(0,1fr) minmax(0,1fr) 20px;gap:5px}
+ .rank-row td:nth-child(3){grid-row:2/4;align-self:start}.rank-row .cell-sub{font-size:10px;white-space:normal}
+ .metric-count{font-size:9px;margin-left:3px}.rank-row .score-sub{font-size:9px;white-space:normal}.rank-row .node-label{font-size:13px}
+ .hour-chart{gap:2px}.hour-chart small{font-size:8px}
+ .site-stats b{white-space:normal}
+}
+@media(max-width:375px){.brand-icon{width:27px;height:27px}.brand b{font-size:13px}.topbar{padding:0 8px}.header-actions .icon-button{width:25px;height:25px}.hour-chart{grid-template-columns:repeat(12,minmax(0,1fr))}}
+
+@media(max-width:720px){
+ .recommendation{flex-wrap:nowrap}.recommendation .button{font-size:0;border:0;padding:4px;min-height:29px}.recommendation .button span{font-size:18px}
+ .ranking .section-head p{display:none}.ranking .section-head{align-items:flex-start;gap:5px}.campaign-settings summary{padding-top:3px;padding-bottom:3px}
+ .rank-row td:nth-child(2) .cell-sub:empty{display:none}
+}

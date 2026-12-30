@@ -55,53 +55,67 @@
   }
   function plannedFor(j){let p=num(j?.planned_slots);if(p!==null)return p;const i=num(j?.config?.interval_minutes),h=num(j?.config?.duration_hours);return i>0&&h>0?Math.ceil(h*60/i):null;}
   function totalNodes(j){return Array.isArray(j?.config?.node_ids)?j.config.node_ids.length:state.rows.length||null;}
+  function coverageOf(n){
+    const observed=first(n.elapsed_slots,n.observed_slots,n.expected_rounds);
+    return {valid:first(n.scored_rounds,n.rounds,n.download_attempts),observed,
+      pct:first(n.elapsed_coverage_pct,n.observed_coverage_pct,n.coverage_pct),
+      planned:n.planned_slots, progress:n.schedule_progress_pct};
+  }
+  function scheduleLabel(item,legacy=false){
+    if(!item||item.state==='none')return '—';
+    if(item.state==='running')return legacy?'本轮进行中 · 按候选轮换':'采样中';
+    return (item.state==='due'?'待执行 ':'')+fmtDate(item.planned_utc,true);
+  }
   function renderCampaign(){
     const j=state.job;
     if(!j){
-      $('task-title').textContent='暂无测试任务';$('task-subtitle').textContent='新建一个持续采样任务，评估节点稳定性。';$('task-status').className='badge neutral';$('task-status').textContent='尚未开始';$('progress-section').hidden=true;$('campaign-meta').innerHTML='';$('stop-task').hidden=true;return;
+      $('task-title').textContent='暂无测试任务';$('task-subtitle').textContent='新建独立测试，持续采样节点质量。';$('task-status').className='badge neutral';$('task-status').textContent='尚未开始';$('progress-section').hidden=true;$('campaign-meta').innerHTML='';$('campaign-settings').hidden=true;$('next-schedule').hidden=true;$('stop-task').hidden=true;return;
     }
     const c=j.config||{},slots=j.slots||{}, planned=plannedFor(j);
     const completed=num(slots.complete)??num(slots.completed)??0;
     const observed=Object.entries(slots).reduce((a,[k,v])=>a+((['running','queued','pending'].includes(k))?0:(num(v)??0)),0);
     const errors=Math.max(0,observed-completed);
-    const p=planned>0?Math.min(100,Math.max(0,observed/planned*100)):0;
-    const isCurrent=j.id===state.status?.active_id;
+    const elapsed=Math.min(planned??Infinity,Math.max(observed,num(j.elapsed_slots)??0));
+    const p=planned>0?Math.min(100,Math.max(0,elapsed/planned*100)):0;
+    const isCurrent=j.id===state.status?.active_id&&activeJob(j);
     $('task-title').textContent=jobName(j);
-    $('task-subtitle').textContent=(j.is_baseline?'初始测试 · 现有采集记录':isCurrent?'当前测试':'历史记录')+' · '+(totalNodes(j)===null?'节点数量待加载':whole(totalNodes(j))+' 个节点')+' · 独立测试环境';
+    $('task-subtitle').textContent=(isCurrent?'当前测试':j.id===state.status?.active_id?'最近结束':'历史记录')+' · '+(totalNodes(j)===null?'节点数量待加载':whole(totalNodes(j))+' 个节点')+(j.is_baseline?' · 旧版轮换':'')+' · '+(present(c.duration_hours)?whole(c.duration_hours)+' 小时':'时长待确认');
     let status=labels[j.status]||['状态未知','neutral'];
     $('task-status').className='badge '+status[1];$('task-status').textContent=status[0];
     $('stop-task').hidden=!state.status?.write_enabled||!activeJob(j)||j.is_baseline||j.status==='stopping';
     $('progress-section').hidden=planned===null||planned===0;
-    $('progress-caption').textContent='已处理轮次';
-    $('progress-amount').textContent=whole(observed)+' / '+whole(planned)+' 轮';
+    $('progress-caption').textContent='站点采样进度';
+    $('progress-amount').textContent=whole(elapsed)+' / '+whole(planned)+' 轮';
     $('progress-bar').style.width=p+'%';
-    $('progress-notes').innerHTML='<span>有效完成 '+whole(completed)+' 轮'+(errors?' · 未完整 '+whole(errors)+' 轮':'')+'</span><span>'+ (j.status==='completed'?'采样计划已结束':nfmt(p,1)+'% 已处理')+'</span>';
+    $('progress-notes').innerHTML='<span>已到期 '+whole(elapsed)+' · 轮次完成 '+whole(completed)+(errors?' · 其他 '+whole(errors):'')+'</span><span>'+ (j.status==='completed'?'计划已结束':nfmt(p,1)+'%')+'</span>';
     const entries=[
       ['站点采样',present(c.interval_minutes)?nfmt(c.interval_minutes,1)+' 分钟/轮':'—'],
-      ['下载测速',Number(c.download_interval_minutes)===0?'已关闭':present(c.download_interval_minutes)?nfmt(c.download_interval_minutes,1)+(c.legacy_download_rotation?' 分钟/轮换批':' 分钟/轮'):'—'],
-      ['测试时长',present(c.duration_hours)?whole(c.duration_hours)+' 小时':'—'],
+      ['下载测速',Number(c.download_interval_minutes)===0?'已关闭':present(c.download_interval_minutes)?nfmt(c.download_interval_minutes,1)+' 分钟/批（节点轮换）':'—'],
+      ['单次载荷',present(c.download_bytes)?nfmt(c.download_bytes/MIB,2)+' MiB':'—'],
+      ['下载预算',present(c.download_budget_mib)?nfmt(c.download_budget_mib,1)+' MiB（倍率折算）':'—'],
       ['开始时间',fmtDate(first(j.start,j.started_utc),true)],
-      ['预计结束',fmtDate(j.end,true)]
+      ['计划结束',fmtDate(j.end,true)]
     ];
-    if(activeJob(j)&&j.status==='running'){
-      const start=dt(j.start),i=num(c.interval_minutes),end=dt(j.end);
-      if(start!==null&&i>0&&end!==null){
-        const next=start+Math.max(0,Math.ceil(((dt(state.status?.server_now)??Date.now())-start)/(i*60000)))*i*60000;
-        if(next<end)entries.push(['下一计划采样',fmtDate(next,true)]);
-      }
-    }
+    if(c.download_changed_utc)entries.push(['测速间隔调整于',fmtDate(c.download_changed_utc,true)]);
+    const sch=j.next_schedule||{};
+    const next=$('next-schedule');next.hidden=!(activeJob(j)&&j.status==='running');
+    next.innerHTML='<span><b>下次网站</b> '+esc(scheduleLabel(sch.sites))+'</span><span><b>下次下载批次</b> '+esc(Number(c.download_interval_minutes)===0?'已关闭':scheduleLabel(sch.download,j.is_baseline))+'</span>';
+    $('campaign-settings').hidden=false;
     $('campaign-meta').innerHTML=entries.map(([k,v])=>'<div><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>').join('');
   }
+  const downloadReady=n=>present(downMetric(n))&&Number(n.download_samples)>=3;
+  const modeRanked=(n,mode)=>mode==='download'?downloadReady(n):mode==='openai'?scored(n)&&present(siteMetric(n,'openai','success_pct')):scored(n);
   function compare(mode,a,b){
-    // Never outrank sufficiently sampled nodes with provisional estimates.
-    const grp=n=>mode==='download'?(present(downMetric(n))?scored(n)?2:1:0):mode==='openai'?(present(siteMetric(n,'openai','success_pct'))?scored(n)?2:1:0):scored(n)?2:eligible(n)?1:0;
-    if(grp(b)!==grp(a))return grp(b)-grp(a);
+    const grp=n=>modeRanked(n,mode)?2:mode==='download'?present(downMetric(n))?1:0:eligible(n)?1:0;
+    const ga=grp(a),gb=grp(b);
+    if(ga!==gb)return gb-ga;
+    if(ga!==2)return nameOf(a).localeCompare(nameOf(b),'zh-CN');
     const val=(n,k)=>num(k(n))??-Infinity;
     const descending=k=>val(b,k)-val(a,k);
     const ascending=k=>(num(k(a))??Infinity)-(num(k(b))??Infinity);
-    let res=mode==='openai'?(descending(n=>siteMetric(n,'openai','success_pct'))||ascending(n=>siteMetric(n,'openai','p95'))||descending(n=>n.coverage_pct)):
-      mode==='download'?(descending(downMetric)||descending(n=>n.download_samples)||descending(n=>n.coverage_pct)):
-      (descending(n=>n.score)||descending(n=>n.confidence_pct)||descending(n=>n.selected_success_pct));
+    const res=mode==='openai'?(descending(n=>siteMetric(n,'openai','success_pct'))||ascending(n=>siteMetric(n,'openai','p95'))||descending(n=>coverageOf(n).pct)):
+      mode==='download'?(descending(downMetric)||descending(n=>n.download_samples)):
+      (descending(n=>n.score)||descending(n=>n.fast_success_pct)||ascending(n=>n.worst_site_p95_ms));
     return res||nameOf(a).localeCompare(nameOf(b),'zh-CN');
   }
   function renderRecommend(){
@@ -115,33 +129,52 @@
     $('recommend-title').textContent='当前综合最高分 · '+nameOf(rec);
     const hints=[];
     if(present(rec.both_pct))hints.push('双站同时可达 '+percent(rec.both_pct));
-    if(present(rec.coverage_pct))hints.push('采样覆盖 '+percent(rec.coverage_pct));
+    if(present(coverageOf(rec).pct))hints.push('已结算覆盖 '+percent(coverageOf(rec).pct));
     if(present(rec.max_failure_streak))hints.push('最长连续失败 '+whole(rec.max_failure_streak)+' 轮');
+    if(present(rec.fast_success_pct))hints.push('快速可达 '+percent(rec.fast_success_pct));
     if(present(rec.score))hints.push('综合 '+nfmt(rec.score,1)+' 分');
     $('recommend-text').textContent=hints.join(' · ')||'当前满足评分条件的样本中综合得分最高';
     $('recommend-detail').hidden=false;$('recommend-detail').dataset.nodeId=idOf(rec);
   }
+  function latencyText(n,s,k){
+    const m=n.metrics?.[s]?.total;
+    const label=k.toUpperCase()+' '+millis(siteMetric(n,s,k));
+    const reliable=m?.[k+'_reliable'];
+    return label+(reliable===false&&present(siteMetric(n,s,k))?'（参考）':'');
+  }
   function siteCell(n,s){
-    const pct=siteMetric(n,s,'success_pct'),p95=siteMetric(n,s,'p95'),m=n.metrics?.[s],attempts=m?.attempts;
-    return '<span class="metric-main '+pctClass(pct)+'">'+percent(pct)+'</span><span class="cell-sub">'+(present(p95)?'P95 '+millis(p95):'P95 —')+(present(attempts)?' · '+whole(attempts)+' 次':'')+'</span>';
+    const pct=siteMetric(n,s,'success_pct'),m=n.metrics?.[s],attempts=first(m?.attempts,n[s+'_attempts']);
+    const counts=present(m?.ok)&&present(attempts)?whole(m.ok)+'/'+whole(attempts):present(attempts)?whole(attempts)+' 次':'';
+    return '<span class="metric-main '+pctClass(pct)+'">'+percent(pct)+'</span><span class="metric-count">'+esc(counts)+'</span><span class="cell-sub">'+esc(latencyText(n,s,'p95'))+'</span>';
   }
   function renderRank(){
     const query=$('search').value.trim().toLowerCase();
     const sorted=state.rows.slice().sort((a,b)=>compare(state.mode,a,b));
-    const matches=sorted.map((n,i)=>({n,i})).filter(({n})=>nameOf(n).toLowerCase().includes(query));
+    let place=0;
+    const ranked=sorted.map(n=>({n,rank:modeRanked(n,state.mode)?++place:null}));
+    const matches=ranked.filter(({n})=>nameOf(n).toLowerCase().includes(query));
     const shown=state.expanded||query?matches:matches.slice(0,10);
     $('node-count').textContent=sorted.length?whole(sorted.length):'';
     if(!shown.length){
       $('rank-body').innerHTML='<tr><td colspan="8" class="empty-cell">'+(query?'未找到匹配节点':state.job?'还没有可展示的采样记录':'暂无测试数据')+'</td></tr>';
     }else{
-      $('rank-body').innerHTML=shown.map(({n,i})=>{
-        const nid=esc(idOf(n)),score=num(n.score), valid=scored(n),obs=first(n.rounds,n.download_attempts),expected=n.expected_rounds;
-        const rank=valid&&((state.mode!=='download'||present(downMetric(n)))&&(state.mode!=='openai'||present(siteMetric(n,'openai','success_pct'))))?'<span class="'+(i<3?'rank-top':'rank-number')+'">'+(i+1)+'</span>':'<span class="rank-number">—</span>';
-        const d=downMetric(n);
-        return '<tr class="rank-row" data-node-id="'+nid+'"><td>'+rank+'</td><td><button type="button" data-detail="'+nid+'" class="node-button node-label">'+esc(nameOf(n))+'</button><span class="cell-sub">'+(valid?'已评分':eligible(n)?'暂定 · 样本不足':'等待采样')+(present(n.factor)&&Number(n.factor)!==1?' · '+nfmt(n.factor,2)+'×':'')+'</span></td><td><span class="score '+(score===null?'na':'')+'">'+nfmt(score,1)+'</span><span class="score-sub">'+(present(n.score)&&present(n.confidence_pct)?'置信 '+percent(n.confidence_pct):'')+'</span></td><td data-label="Google">'+siteCell(n,'google')+'</td><td data-label="OpenAI API">'+siteCell(n,'openai')+'</td><td data-label="下载"><span class="metric-main '+(!present(d)?'na':'')+'">'+speed(d)+'</span><span class="cell-sub">'+(present(n.download_samples)&&n.download_samples>0?whole(n.download_samples)+' 次有效测速':'未测速')+'</span></td><td data-label="样本覆盖"><span class="metric-main '+(!present(n.coverage_pct)?'na':'')+'">'+percent(n.coverage_pct)+'</span><span class="cell-sub">'+whole(obs)+' / '+whole(expected)+' 轮</span></td><td><button type="button" class="arrow" aria-label="查看 '+esc(nameOf(n))+' 详情" data-detail="'+nid+'">›</button></td></tr>';
+      $('rank-body').innerHTML=shown.map(({n,rank})=>{
+        const nid=esc(idOf(n)),valid=scored(n),d=downMetric(n),cov=coverageOf(n);
+        const rankHtml=rank!==null?'<span class="'+(rank<=3?'rank-top':'rank-number')+'">'+rank+'</span>':'<span class="rank-number">—</span>';
+        const ds=first(n.download_samples,n.metrics?.download?.samples);
+        const attempts=first(n.download_attempts,n.metrics?.download?.attempts);
+        const downNote=present(ds)?whole(ds)+'/'+whole(attempts)+' 次成功'+(Number(ds)<3&&Number(ds)>0?' · 参考':''):'未测量';
+        const score=valid?nfmt(n.score,1):'—';
+        const sampleLabel=valid?'证据充足':eligible(n)?'待达标':'待采样';
+        return '<tr class="rank-row" data-node-id="'+nid+'"><td>'+rankHtml+'</td><td><button type="button" data-detail="'+nid+'" class="node-button node-label">'+esc(nameOf(n))+'</button><span class="cell-sub">'+(present(n.factor)&&Number(n.factor)!==1?'流量 '+nfmt(n.factor,2)+'×':'')+'</span></td>'+
+          '<td><span class="score '+(!valid?'na':'')+'">'+score+'</span><span class="score-sub">'+sampleLabel+'</span></td>'+
+          '<td data-label="Google">'+siteCell(n,'google')+'</td><td data-label="OpenAI API">'+siteCell(n,'openai')+'</td>'+
+          '<td data-label="下载"><span class="metric-main">'+speed(d)+'</span><span class="cell-sub">'+downNote+'</span></td>'+
+          '<td data-label="采样覆盖"><span class="metric-main">'+percent(cov.pct)+'</span><span class="cell-sub">'+esc(whole(cov.valid)+'/'+whole(cov.observed)+' 轮')+'</span></td>'+
+          '<td><button class="arrow" type="button" data-detail="'+nid+'" aria-label="查看 '+esc(nameOf(n))+' 详情">›</button></td></tr>';
       }).join('');
     }
-    $('ranking-summary').textContent=matches.length?'显示 '+shown.length+' / '+matches.length+' 个节点 · 已评分 '+sorted.filter(scored).length+' 个':'暂无可展示节点';
+    $('ranking-summary').textContent=matches.length?'显示 '+shown.length+' / '+matches.length+' 个节点 · '+(state.mode==='download'?'测速达标 ':'证据充足 ')+place+' 个':'暂无可展示节点';
     $('show-all').hidden=matches.length<=10||!!query;$('show-all').textContent=state.expanded?'收起列表':'展开全部 '+matches.length+' 个节点';
   }
   function renderHistory(){
@@ -170,29 +203,31 @@
     }finally{state.busy=false;$('refresh').disabled=false;if(state.pendingRefresh){state.pendingRefresh=false;refresh();}}
   }
   function sampleState(sample){
-    if(!sample||sample.valid_round===false||sample.included_in_score===false)return 'missing';
+    if(!sample||sample.valid_round===false)return 'missing';
     const s=String(sample.status||'').toLowerCase();
     if(['ok','success','reachable','pass'].includes(s))return 'ok';
-    if(['reserved','skipped','missing','not_run','not_tested','not_attempted','budget','budget_exhausted','not_scheduled','disabled','pending','wifi_unavailable','missed','interrupted','invalid','running','cancelled'].includes(s))return 'missing';
+    if(['reserved','skipped','missing','not_run','not_tested','not_attempted','budget','budget_exhausted','budget_skipped','not_scheduled','disabled','pending','wifi_unavailable','missed','interrupted','invalid','running','cancelled'].includes(s))return 'missing';
     const h=num(sample.http),err=String(sample.error_kind||'').toLowerCase();
-    if((h!==null&&[403,429].includes(h))||/reject|rate.limit|blocked|challenge|http.status/.test(err))return 'reject';
+    if((h!==null&&[403,429].includes(h))||['http_403','http_429','forbidden_or_region','rate_limited','blocked','challenge'].includes(s)||/reject|rate.limit|blocked|challenge/.test(err))return 'reject';
     return 'fail';
   }
   function reason(sample){
     const ok=sampleState(sample)==='ok';
     if(ok)return sample.site==='openai'?'网关可达':'访问成功';
-    if(sampleState(sample)==='missing')return '未测量';
-    const r=String(sample.status||sample.error_kind||'失败');
+    if(sampleState(sample)==='missing')return sample.valid_round===false?'无效轮次（不计分）':({reserved:'预算已预留但未完成',budget_exhausted:'预算不足',budget_skipped:'预算不足',wifi_unavailable:'本机 Wi-Fi 不可用',missed:'错过计划时段',interrupted:'轮次中断',invalid:'无效轮次',cancelled:'已取消'})[sample.status]||'未测量';
+    const detail=String(sample.error_kind||'');
+    const r=String(sample.status||'失败');
     const dict={timeout:'超时',dns:'DNS 解析失败',connect:'连接失败',tls:'TLS 握手失败',http:'HTTP 响应异常',http_status:'HTTP 状态不符合预期',http_error:'HTTP 响应异常',read_timeout:'读取超时',network_error:'网络连接失败',connection_error:'连接失败',tls_error:'TLS 握手失败',forbidden_or_region:'访问受限或地区限制',wrong_length:'响应长度异常',encoded_body:'响应编码异常',ssl_error:'TLS 握手失败',bad_body:'响应内容异常',network:'网络异常',network_unavailable:'网络不可用',cancelled:'已取消',interrupted:'采样中断',curl_error:'传输异常',fail:'访问失败',failed:'访问失败',error:'访问失败',blocked:'访问受限',rate_limited:'服务限流',challenge:'服务验证'};
-    if(Number(sample.http)===429)return '服务限流';
-    if(Number(sample.http)===403)return '访问受限（403）';
-    return dict[r.toLowerCase()]||r.slice(0,96);
+    if(Number(sample.http)===429||['http_429','rate_limited'].includes(r))return '服务限流（429）';
+    if(Number(sample.http)===403||['http_403','forbidden_or_region'].includes(r))return '访问受限（403）';
+    if(/^http_[0-9]{3}$/.test(r))return 'HTTP '+r.slice(5)+' 响应异常';
+    return dict[r.toLowerCase()]||dict[detail.toLowerCase()]||'其他请求异常';
   }
   function samplesFor(data,site){return (Array.isArray(data.samples)?data.samples:[]).filter(s=>s.site===site||(site==='download'&&s.kind==='download'));}
   const coord=s=>num(first(s.slot,s.round_id));
   function timelines(data,site){
     const ss=samplesFor(data,site), slots=(data.slots||[]).filter(s=>!s.kind||['site','sites','site_probe','sample','latency'].includes(s.kind)).slice().sort((a,b)=>(coord(a)??0)-(coord(b)??0));
-    const seen=new Map(ss.filter(s=>present(coord(s))&&s.valid_round!==false&&s.included_in_score!==false).map(s=>[coord(s),s]));
+    const seen=new Map(ss.filter(s=>present(coord(s))&&s.valid_round!==false).map(s=>[coord(s),s]));
     let groups=[];
     if(slots.length){
       // Group dense histories into chronological buckets. Empty/unsampled slots remain visible.
@@ -239,9 +274,9 @@
     const met=n.metrics?.[s], su=siteMetric(n,s,'success_pct');
     const samples=samplesFor(data,s);
     return '<div class="site-block"><div class="site-heading"><strong>'+SITES[s]+'</strong><span class="metric-main '+pctClass(su)+'">'+percent(su)+(present(met?.attempts)?' · '+whole(met.attempts)+' 次':'')+'</span></div>'+
-      '<div class="site-stats">'+[['P50',millis(siteMetric(n,s,'p50'))],['P95',millis(siteMetric(n,s,'p95'))],['P99',millis(siteMetric(n,s,'p99'))],['抖动',millis(siteMetric(n,s,'jitter'))]].map(([k,v])=>stat(k,v)).join('')+'</div>'+
+      '<div class="site-stats">'+[['P50',millis(siteMetric(n,s,'p50'))],['P95',latencyText(n,s,'p95').replace('P95 ', '')],['P99',latencyText(n,s,'p99').replace('P99 ', '')],['抖动',millis(siteMetric(n,s,'jitter'))]].map(([k,v])=>stat(k,v)).join('')+'</div>'+
       timelines(data,s)+chart(samples)+
-      '<p class="helper">连接 P50 '+millis(siteMetric(n,s,'connect'))+' · 首字节 P50 '+millis(siteMetric(n,s,'ttfb'))+'</p></div>';
+      '<p class="helper">代理连接 P50 '+millis(siteMetric(n,s,'connect'))+' · 响应头完成 P50 '+millis(siteMetric(n,s,'ttfb'))+'</p></div>';
   }
   function records(samples,kind,all=false){
     const recent=samples.slice().reverse(), displayed=all?recent.slice(12):recent.slice(0,12);
@@ -251,26 +286,65 @@
       const http=present(s.http)?'HTTP '+whole(s.http):'';
       const detail=kind==='download'?(sampleState(s)==='missing'?'未执行':ok?(present(s.bytes)?nfmt(s.bytes/MIB,2)+' MiB':'完成'):reason(s)):reason(s);
       const value=kind==='download'?(ok?speed(s.mbps):'—'):(present(s.ms)?millis(s.ms):'—');
-      return '<div class="record"><time>'+esc(fmtDate(first(s.stamp,s.planned_utc)))+'</time><div><b>'+esc(host)+' · '+esc(detail)+'</b><small>'+esc(http+(present(s.connect_ms)?' · 连接 '+millis(s.connect_ms):'')+(present(s.ttfb)?' · 首字节 '+millis(s.ttfb):''))+'</small></div><span class="record-val">'+esc(value)+'</span></div>';
+      return '<div class="record"><time>'+esc(fmtDate(first(s.stamp,s.planned_utc)))+'</time><div><b>'+esc(host)+' · '+esc(detail)+'</b><small>'+esc(http+(s.included_in_score===false&&kind!=='download'?' · 未计分':'')+(present(s.connect_ms)?' · 代理连接 '+millis(s.connect_ms):'')+(present(s.ttfb)?' · 响应头完成 '+millis(s.ttfb):''))+'</small></div><span class="record-val">'+esc(value)+'</span></div>';
     }).join('');
     return '<div class="record-list">'+rows+'</div>';
   }
+  function hourlyChart(rows){
+    if(!Array.isArray(rows)||!rows.some(r=>Number(r.rounds)>0))return '<p class="chart-empty">暂无分时记录。</p>';
+    return '<div class="hour-chart" aria-label="北京时间分时可达率">'+rows.map(r=>{
+      const rounds=num(r.rounds)||0,p=num(r.success_pct),fast=num(r.fast_success_pct);
+      const pct=p===null?0:Math.max(0,Math.min(100,p)),fp=fast===null?0:Math.max(0,Math.min(pct,fast));
+      const hour=String(r.hour).padStart(2,'0');
+      const label=hour+':00 '+(rounds?whole(r.ok)+'/'+whole(rounds)+' 轮可达 · '+whole(r.fast_ok)+' 轮快速':'未采样');
+      return '<div title="'+esc(label)+'" aria-label="'+esc(label)+'"><span class="hour-bar '+(!rounds?'no-hour':'')+'" style="--reachable:'+pct+'%;--fast:'+fp+'%"></span><small>'+esc(hour)+'</small></div>';
+    }).join('')+'</div><p class="helper">绿色为快速可达，浅绿为可达但较慢，橙色为失败；灰色无样本。按北京时间小时汇总，不代表连续在线。</p>';
+  }
+  function networkDiagnostics(data,n){
+    const local=Array.isArray(data.local_baseline)?data.local_baseline:[], dns=Array.isArray(data.node_dns)?data.node_dns:[], icmp=Array.isArray(data.endpoint_probes)?data.endpoint_probes:[];
+    const validLocal=local.filter(r=>r.valid_round!==false);
+    const latest=validLocal.at(-1), dm=n.metrics?.dns;
+    const localHtml=latest?'<div class="site-stats">'+[
+      ['Wi-Fi 信号',present(latest.signal_pct)?percent(latest.signal_pct):present(latest.rssi_dbm)?whole(latest.rssi_dbm)+' dBm':'—'],
+      ['链路速率',speed(latest.link_rate_mbps)],
+      ['网关 RTT',millis(latest.gateway_rtt_ms)],
+      ['网关丢包',percent(latest.gateway_loss_pct)],
+      ['本机 DNS',millis(latest.dns_ms)],
+      ['有效记录',whole(validLocal.length)]
+    ].map(([k,v])=>stat(k,v)).join('')+'</div><p class="helper">最近有效记录 '+esc(fmtDate(latest.stamp))+'；链路速率不是实测下载速度。</p>':'<p class="helper">本任务无本机网络基线记录（旧任务可能未采集）。</p>';
+    const dnsHtml=dns.length?'<div class="site-stats">'+[
+      ['有效观察',whole(dm?.observations)],['成功率',percent(dm?.success_pct)],
+      ['P50',millis(dm?.latency?.p50)],['P95',millis(dm?.latency?.p95)]
+    ].map(([k,v])=>stat(k,v)).join('')+'</div>':'<p class="helper">暂无入口 DNS 记录。</p>';
+    const lossNote=n.icmp_all_no_reply?'所有已发包样本无回复，可能屏蔽 ICMP；不能据此判定节点不可用。':'ICMP 仅反映本机到节点入口的直接路径，不计入业务评分。';
+    const icmpHtml='<div class="site-stats">'+[
+      ['入口未回包率',percent(n.icmp_loss_pct)],['发送 / 回复',present(n.icmp_tx)?whole(n.icmp_tx)+'/'+whole(n.icmp_rx):'—'],
+      ['平均 RTT',millis(n.icmp_rtt_avg_ms)],['抖动',millis(n.icmp_jitter_ms)],
+      ['探测轮次',whole(first(n.icmp_measured_samples,n.icmp_samples))],['无回复轮次',whole(n.icmp_no_reply_samples)]
+    ].map(([k,v])=>stat(k,v)).join('')+'</div><p class="helper">'+esc(lossNote)+(icmp.length?'':' 暂无入口记录。')+'</p>';
+    return '<details class="detail-group diagnostic-group"><summary>网络诊断 · 本机 Wi-Fi / DNS / 入口 ICMP</summary><h4>本机网络基线</h4>'+localHtml+'<p class="helper">网关不回 ICMP 不一定表示网络故障。基线异常不作为单个节点故障。</p><h4>节点入口 DNS</h4>'+dnsHtml+'<p class="helper">是本机解析节点入口地址，不是代理远端解析 Google/OpenAI。</p><h4>入口 ICMP</h4>'+icmpHtml+'</details>';
+  }
   function renderDetail(data,fallback){
     const n={...fallback,...data,...(data.node&&typeof data.node==='object'?data.node:{})}; if(typeof data.node==='object')n.node=first(data.node.name,data.node.node,fallback?.name);
-    $('node-title').textContent=nameOf(n);$('node-subtitle').textContent=jobName(data.job||state.job)+' · '+(scored(n)?'已评分':'样本不足或尚未完成');
+    const cov=coverageOf(n);
+    $('node-title').textContent=nameOf(n);$('node-subtitle').textContent=jobName(data.job||state.job)+' · '+(scored(n)?'证据充足':'样本不足或尚未完成');
     const failures=(data.samples||[]).filter(s=>s.site!=='download'&&s.kind!=='download'&&['fail','reject'].includes(sampleState(s))).sort((a,b)=>(dt(a.stamp)??0)-(dt(b.stamp)??0));
     const downloads=samplesFor(data,'download').slice().sort((a,b)=>(dt(a.stamp)??0)-(dt(b.stamp)??0));
     const comps=Array.isArray(n.score_components)?n.score_components:[];
-    const chosen=data.job?.config?.sites||n.selected_sites||['google','openai']; const icmp=Array.isArray(data.endpoint_probes)?data.endpoint_probes:[];
+    const chosen=data.job?.config?.sites||n.selected_sites||['google','openai'];
+    const categories=Array.isArray(n.failures)?n.failures.filter(c=>c.site!=='download'):[];
+    const categoryHtml=categories.length?'<div class="error-chips">'+categories.map(c=>'<span>'+esc((SITES[c.site]||'下载')+' · '+reason({status:c.status,site:c.site})+' '+whole(c.count)+' 次')+'</span>').join('')+'</div>':'';
+    const details=Number(n.score_version)>=2?'综合评分 = 70% × 所选站点同轮全部可达率 + 30% × 同轮全部快速可达率（各站≤ '+whole(n.fast_threshold_ms||2000)+' ms）。下载、倍率及 ICMP 不扣业务分。':'旧评分口径，勿与新版直接比较。';
     $('node-content').innerHTML='<div class="detail-summary">'+[
-      ['综合评分',nfmt(n.score,1)],['采样覆盖',percent(n.coverage_pct)],['下载中位',speed(downMetric(n))]
+      ['综合评分',scored(n)?nfmt(n.score,1):'待达标'],['本轮覆盖',whole(cov.valid)+'/'+whole(cov.observed)],['快速可达',percent(n.fast_success_pct)]
     ].map(([k,v])=>'<div class="detail-kpi"><small>'+esc(k)+'</small><strong>'+esc(v)+'</strong></div>').join('')+'</div>'+
-    '<section class="detail-group"><h3>评分依据</h3><p class="helper">置信度 '+percent(n.confidence_pct)+' · 最长连续失败 '+whole(n.max_failure_streak)+' 轮 · 已有样本 '+whole(first(n.rounds,n.download_attempts))+'/'+whole(n.expected_rounds)+' 轮</p>'+
-    (comps.length?'<div class="record-list">'+comps.map(c=>'<div class="record"><b>'+esc(c.label||c.key)+'</b><div><b>'+esc(c.available===false?'未评估':nfmt(c.value,1))+'</b><small>'+esc((present(c.effective_weight)?'有效权重 '+percent(c.effective_weight)+' · ':'')+String(c.explanation||'').slice(0,240))+'</small></div><span class="record-val">'+(c.available===false?'—':esc(nfmt(first(c.contribution,c.weighted),2)))+'</span></div>').join('')+'</div>':'<p class="helper">还没有充分样本用于拆分评分。</p>')+'</section>'+
-    '<section class="detail-group"><h3>站点访问与延迟趋势</h3>'+Object.keys(SITES).filter(s=>chosen.includes(s)).map(s=>siteDetail(n,data,s)).join('')+'<p class="helper">时间轴单位为采样轮次；缺测不记作成功或失败，延迟仅统计满足响应条件的请求。</p></section>'+
-    '<section class="detail-group"><h3>失败记录 <span class="count">'+failures.length+'</span></h3>'+records(failures,'failure')+(failures.length>12?'<details><summary>查看其余 '+(failures.length-12)+' 条记录</summary>'+records(failures,'failure',true)+'</details>':'')+'</section>'+
-    '<section class="detail-group"><h3>下载测速 <span class="count">'+downloads.length+'</span></h3><p class="helper">速度中位 '+speed(downMetric(n))+' · 波动 '+percent(n.download_volatility_pct)+'；未执行不计为零。</p>'+records(downloads,'download')+(downloads.length>12?'<details><summary>查看其余 '+(downloads.length-12)+' 条记录</summary>'+records(downloads,'download',true)+'</details>':'')+'</section>'+
-    '<section class="detail-group"><h3>节点入口 ICMP（独立参考）</h3><div class="site-stats">'+[['有效丢包率',percent(n.icmp_loss_pct)],['平均 RTT',millis(n.icmp_rtt_avg_ms)],['抖动',millis(n.icmp_jitter_ms)],['有效记录',present(n.icmp_samples)?whole(n.icmp_samples):'—']].map(([k,v])=>stat(k,v)).join('')+'</div><p class="helper">'+(!icmp.length?'暂无独立入口探测记录。':'此项只测设备到入口，'+whole(icmp.length)+' 条记录。')+' 不代表代理后的 Google/OpenAI 真实可达性，也不计入业务评分。</p></section>'+
+    '<section class="detail-group"><h3>评分依据</h3><p class="helper">'+esc(details)+'</p><p class="helper">评分版本 '+esc(whole(n.score_version))+' · '+esc(whole(cov.valid))+' 个有效计分轮次 / 全程 '+esc(whole(cov.planned))+' 轮 · 已到期覆盖 '+esc(percent(cov.pct))+' · 实测跨度 '+esc(nfmt(n.sample_hours,1))+' 小时 · 最长连续失败 '+esc(whole(n.max_failure_streak))+' 轮。'+(scored(n)?'':'暂无正式排名，观察结果不代表长期稳定。')+'</p>'+
+    (scored(n)&&comps.length?'<div class="record-list">'+comps.map(c=>'<div class="record"><b>'+esc(c.label||c.key)+'</b><div><b>'+esc(c.available===false?'未评估':nfmt(c.value,1))+'</b><small>'+esc((present(c.effective_weight)?'有效权重 '+percent(c.effective_weight)+' · ':'')+String(c.explanation||'').slice(0,240))+'</small></div><span class="record-val">'+(c.available===false?'—':esc(nfmt(first(c.contribution,c.weighted),2)))+'</span></div>').join('')+'</div>':'')+'</section>'+
+    '<section class="detail-group"><h3>近期异常 <span class="count">'+failures.length+'</span></h3>'+categoryHtml+records(failures,'failure')+(failures.length>12?'<details><summary>查看其余 '+(failures.length-12)+' 条记录</summary>'+records(failures,'failure',true)+'</details>':'')+'</section>'+
+    '<section class="detail-group"><h3>分时可达性</h3>'+hourlyChart(n.hourly)+'</section>'+
+    '<details class="detail-group diagnostic-group"><summary>各站点延迟、时间线与请求详情</summary>'+Object.keys(SITES).filter(s=>chosen.includes(s)).map(s=>siteDetail(n,data,s)).join('')+'<p class="helper">缺测不是访问失败；延迟只统计满足响应条件的请求。P95/P99 样本不足仅参考。</p></details>'+
+    '<details class="detail-group diagnostic-group"><summary>下载测速 · '+whole(n.download_samples)+' 次成功</summary><p class="helper">测速中位 '+speed(downMetric(n))+' · 有效 '+whole(n.download_samples)+'/'+whole(n.download_attempts)+' 次 · 波动 '+percent(n.download_volatility_pct)+'。少于 3 次有效样本仅参考，未执行不记零。</p>'+records(downloads,'download')+(downloads.length>12?'<details><summary>查看其余 '+(downloads.length-12)+' 条记录</summary>'+records(downloads,'download',true)+'</details>':'')+'</details>'+
+    networkDiagnostics(data,n)+
     '<p class="footnote">OpenAI 仅验证 API 网关可达性；HTTPS 失败率不是网络层 ICMP 丢包率。时间均为北京时间。</p>';
   }
   async function openDetail(nodeId){
@@ -365,7 +439,7 @@
     $('ranking-mode').addEventListener('click',e=>{const b=e.target.closest('[data-mode]');if(!b)return;state.mode=b.dataset.mode;for(const x of $('ranking-mode').querySelectorAll('button')){const sel=x===b;x.classList.toggle('selected',sel);x.setAttribute('aria-pressed',String(sel));}renderRank();});
     $('search').addEventListener('input',renderRank);
     $('show-all').addEventListener('click',()=>{state.expanded=!state.expanded;renderRank();});
-    $('export-button').addEventListener('click',()=>{if(state.job){const kind=$('export-kind').value;if(['rank','samples','endpoint'].includes(kind))window.location.href='/api/jobs/'+encodeURIComponent(state.job.id)+'/export.csv?kind='+kind;}});
+    $('export-button').addEventListener('click',()=>{if(state.job){const kind=$('export-kind').value;if(['rank','samples','endpoint','slots','local_baseline','node_dns'].includes(kind))window.location.href='/api/jobs/'+encodeURIComponent(state.job.id)+'/export.csv?kind='+kind;}});
     $('rank-body').addEventListener('click',e=>{const b=e.target.closest('[data-detail]');if(b){openDetail(b.dataset.detail);return;}const row=e.target.closest('[data-node-id]');if(row&&!window.getSelection()?.toString())openDetail(row.dataset.nodeId);});
     $('recommend-detail').addEventListener('click',e=>openDetail(e.currentTarget.dataset.nodeId));
     $('create-task').addEventListener('click',openCreate);
