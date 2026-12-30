@@ -50,6 +50,8 @@ class Dashboard:
         config=dict(DEFAULT_CONFIG)
         config["node_ids"]=[n["id"] for n in self.inventory()]
         config["interval_minutes"]=campaign.get("interval_seconds",600)/60
+        config["download_interval_minutes"]=campaign.get("legacy_download_interval_seconds",campaign.get("interval_seconds",600))/60
+        if campaign.get("legacy_download_changed_utc"):config["download_changed_utc"]=campaign["legacy_download_changed_utc"]
         planned=campaign.get("planned_slots",144)
         start=iso_epoch(campaign.get("anchor_utc_epoch"));end=iso_epoch(campaign.get("deadline_utc_epoch"))
         status="completed" if campaign.get("state")=="complete" else "running"

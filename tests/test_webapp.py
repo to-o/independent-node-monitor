@@ -29,6 +29,17 @@ class WebTests(unittest.TestCase):
         self.assertEqual(p["inventory"],[{k:self.node[k] for k in ("id","name","factor")}])
         self.assertEqual(self.request("/api/jobs/baseline/rank")[0],200)
         self.assertEqual(self.request("/api/jobs/baseline/nodes/sample-node")[0],200)
+    def test_baseline_download_interval_updates_from_metadata(self):
+        p=self.root/"campaign.json"; m=json.loads(p.read_text())
+        m["legacy_download_interval_seconds"]=1800
+        m["legacy_download_changed_utc"]="2026-12-30T12:10:00+00:00"
+        p.write_text(json.dumps(m))
+        code,result=self.request("/api/status")
+        self.assertEqual(code,200)
+        cfg=result["jobs"][0]["config"]
+        self.assertEqual(cfg["interval_minutes"],10)
+        self.assertEqual(cfg["download_interval_minutes"],30)
+        self.assertEqual(cfg["download_changed_utc"],m["legacy_download_changed_utc"])
     def test_job_create_stop_and_download_default(self):
         self.assertEqual(self.request("/api/jobs",{})[0],401)
         self.assertEqual(self.request("/api/jobs",{},auth=True,origin="https://example.invalid")[0],401)

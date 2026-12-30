@@ -223,6 +223,9 @@ def run(slot=None,kind='legacy'):
     # Preserve original baseline rotation and rolling budget for legacy entry point.
     ranks=ranking(c);today=(now_utc()-dt.timedelta(hours=24)).isoformat(timespec='seconds');seen={x[0] for x in c.execute("SELECT node FROM samples WHERE site='download' AND stamp>=?",(today,))}
     lookup={n['id']:n for n in NODES};limit=8 if rid==1 else 2
+    campaign=json.loads(CAMPAIGN.read_text())
+    period=int(campaign.get('legacy_download_interval_seconds',campaign.get('interval_seconds',600)))
+    if period>0 and slot is not None and (slot*int(campaign.get('interval_seconds',600)))%period!=0:limit=0
     eligible=sorted((r for r in ranks if r['id'] not in seen),key=lambda r:(-r['wilson'],r['factor']))
     if not eligible:
      old=(now_utc()-dt.timedelta(hours=2)).isoformat(timespec='seconds')
