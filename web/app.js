@@ -78,7 +78,7 @@
     $('progress-notes').innerHTML='<span>有效完成 '+whole(completed)+' 轮'+(errors?' · 未完整 '+whole(errors)+' 轮':'')+'</span><span>'+ (j.status==='completed'?'采样计划已结束':nfmt(p,1)+'% 已处理')+'</span>';
     const entries=[
       ['站点采样',present(c.interval_minutes)?nfmt(c.interval_minutes,1)+' 分钟/轮':'—'],
-      ['下载测速',Number(c.download_interval_minutes)===0?'已关闭':present(c.download_interval_minutes)?nfmt(c.download_interval_minutes,1)+' 分钟/轮':'—'],
+      ['下载测速',Number(c.download_interval_minutes)===0?'已关闭':present(c.download_interval_minutes)?nfmt(c.download_interval_minutes,1)+(c.legacy_download_rotation?' 分钟/轮换批':' 分钟/轮'):'—'],
       ['测试时长',present(c.duration_hours)?whole(c.duration_hours)+' 小时':'—'],
       ['开始时间',fmtDate(first(j.start,j.started_utc),true)],
       ['预计结束',fmtDate(j.end,true)]
@@ -86,7 +86,7 @@
     if(activeJob(j)&&j.status==='running'){
       const start=dt(j.start),i=num(c.interval_minutes),end=dt(j.end);
       if(start!==null&&i>0&&end!==null){
-        const next=start+Math.max(0,Math.ceil((Date.now()-start)/(i*60000)))*i*60000;
+        const next=start+Math.max(0,Math.ceil(((dt(state.status?.server_now)??Date.now())-start)/(i*60000)))*i*60000;
         if(next<end)entries.push(['下一计划采样',fmtDate(next,true)]);
       }
     }

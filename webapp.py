@@ -93,7 +93,8 @@ class Dashboard:
             except NotFound:continue
         active=next((r["id"] for r in rows if r["status"] in ("running","stopping")),None)
         if not active:active=next((r["id"] for r in rows if r["status"]=="queued"),None) or (rows[0]["id"] if rows else None)
-        return {"jobs":rows,"active_id":active,"inventory":self.inventory(),"write_enabled":bool(self.token)}
+        from jobs import utc
+        return {"jobs":rows,"active_id":active,"inventory":self.inventory(),"write_enabled":bool(self.token),"server_now":utc(self.root)}
     def job_inventory(self,job):
         # Don't load raw proxy configuration. A snapshot of safe labels exists for
         # jobs started by the worker; queued jobs are filtered against current metadata.
