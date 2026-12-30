@@ -16,5 +16,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -r requirements.txt
-      - run: python -m compileall -q prepare.py monitor.py supervisor.py tests
+      - run: python -m compileall -q prepare.py monitor.py supervisor.py jobs.py quality.py network_metrics.py webapp.py tests
       - run: python -m unittest discover -s tests -v
+      - run: node --check web/app.js

@@ -1,42 +1,41 @@
-# Independent Node Monitor
+# Independent Node Monitor · 节点稳定性测试工具
 
-独立的代理节点稳定性监测工具。面向 Linux + NetworkManager + Mihomo，以真实 HTTPS 请求评估同一批节点，不改变现有 FlClash/Mihomo 的规则、端口或选择状态。
+面向 Linux / Debian 的独立节点质量测试、评分和报告工具。**只测节点，不做代理客户端、订阅管理、自动切换或局域网流量转发。** 使用成熟 Mihomo 作为测试传输核心，不读取或修改正在使用的代理客户端的运行状态。
 
-## 监测口径
+## 功能与判定
 
-- 24 小时固定活动，10 分钟一个计划时段（共 144 个）。每轮对所有支持的节点先后进行 Google、OpenAI 两项测试；最多四个并行节点任务，探针全局节流。Wi-Fi 不可用的时段记为未测试，已经失效的时段不补跑。
-- Google：`https://www.google.com/generate_204`，204、无重定向且空响应为通过。
-- OpenAI：`https://api.openai.com/v1/models`，不携带 API key。只有符合预期的鉴权 401 JSON 才判定 API 入口可达；403、429、挑战页、HTTP 异常、TLS 错误和超时单独记录。这不是登录、模型调用或 ChatGPT 对话验证。
-- 下载：Cloudflare speed 端点，固定 1 MiB，拒绝压缩、错误状态及长度不符的响应。首轮最多 8 个、其余轮次最多 2 个，优先覆盖尚未测速的节点，再抽样复测候选。按名称中的倍率保守预留 24 小时 160 MiB 测速负载；失败也计入预留。此上限不包含探针、协议开销或供应商实际计费，不代表线路理论满速。
-- 排名以同轮双站通过率的 Wilson 置信下界为主，再比较最长/最近连续失败、P95 总耗时、下载速度和倍率。样本不足 20 轮或覆盖不足 12 小时标为暂定，不应据此判断长期稳定性。下载无样本时显示空值。
+| 指标 | 说明 |
+|---|---|
+| 网站连通 | Google HTTPS GET 204、OpenAI API `/v1/models` 未认证请求返回预期 401 鉴权 JSON；分别记录请求成功率、403、429、TLS 异常和超时。 |
+| 时延 | 代理连接/TLS 建连、首响应、完整请求；成功样本 P50/P95/P99、时延波动及最长连续失败。未测或本机网络断连不算节点故障。 |
+| 下载 | Cloudflare 固定长度真实载荷，校验 HTTP 状态/字节数、单并发，记录 Mbps 中位数及波动。短样本并非极限带宽。 |
+| ICMP | 节点服务器直接路径：通过指定 Wi-Fi DNS 解析、绑定 Wi-Fi 发 ICMP；端点去重，记录发送/接收包数、丢包率、平均 RTT 和抖动。无回复可能是屏蔽 ICMP，显示独立状态，不等同代理端到端丢包，也不扣业务分。 |
+| 评分 | 综合 0–100 分，可靠性权重最高，结合连续失败、P95、抖动、吞吐及流量倍率；显示分项、置信/覆盖与暂定状态。不以缺测填零。OpenAI API 入口可达不代表账号、登录或对话可用。 |
 
-## 目录和前提
+默认测试：网站每 **10 分钟**，下载及端点 ICMP **30 分钟独立轮次**，持续 24 小时；下载按节点轮换，默认每轮 2 个、1 MiB/节点、整任务 160 MiB 倍率折算预留（不含探针、协议开销或供应商实际计费）。下载预算耗尽只停下载，网站采样继续；Wi-Fi 断开不走有线。可配置任务时长、两种间隔、站点、节点范围、下载大小、节点数量及预算。任务冻结配置，错过的时段不补测，重启不重置截止；测试不重叠。
+
+## 架构
 
 ```text
-source checkout/             # 仅通用代码
-  prepare.py
-  monitor.py
-  supervisor.py
-  deploy/
-  tests/
-private state/               # 禁止进入 Git，0700
-  nodes.json
-  bin/mihomo                 # 用户自行获取的受信任 Linux 核心
-  core/config.yaml           # 私有节点及认证信息，0600
-  campaign.json
-  monitor.sqlite3
-  summary.json
-  samples.csv
-  rank-24h.csv
-  rank-7d.csv
+浏览器 ── HTTP ── Web API（只读统计 + 有令牌的任务控制）
+                     │
+                     ├── 私有状态目录 / jobs / SQLite、CSV
+                     │
+                     └── 独立 queue worker（systemd 仅 lo + Wi-Fi）
+                             │
+                             ├── 每个节点的 localhost 固定 Mihomo 通道
+                             ├── Google/OpenAI HTTPS 和下载
+                             └── 绑定 Wi-Fi 的直接 ICMP 辅助测量
 ```
 
-系统需要 Python 3.11+（Linux）、NetworkManager/nmcli、iproute2 和支持独立 listener `proxy` 绑定的 Mihomo。安装与本机架构匹配的官方 Mihomo，检查发行说明、来源和校验值。Python 监测运行本身使用标准库；准备配置需要 PyYAML。Debian 若缺少 venv 的 pip 支持，可安装 python3-venv 或使用已安装的 uv 创建独立虚拟环境。
+已有 CLI 基线活动可以继续运行；新版 worker 等它结束且端口空闲后才领取新任务。Web 首页显示当前测试、样本覆盖、综合/AI/下载评分、排名、节点详情和历史任务，支持 CSV 导出。新任务可排队或停止；管理凭据只在本地文件，浏览器只在内存保存。
 
-## 配置及启动
+## 配置安装
 
-1. 从自己的客户端导出已经展开的本地 Clash YAML，其中顶层 `proxies` 是节点列表。不要在仓库内放订阅文件或订阅 URL。仅转换直接 Trojan 节点（TCP/WS/gRPC）；其他协议会跳过，链式代理、未知字段和不安全标签会拒绝，避免误测。源策略组、provider、规则、TUN 不会被继承。
-2. 创建私有状态目录和准备配置。示例中 `INPUT`、`STATE` 为本机路径，按实际情况替换：
+需要 Python 3.11+、NetworkManager、iproute2、ping（可选 ICMP）、Mihomo 官方 Linux 核心、可强制网络接口限制的 systemd。下载并校验可信 Mihomo 发行包及校验值。
+
+1. 用户自行提供**本地、已展开的** Clash YAML（顶层 `proxies`），不要向 Git 提交它或订阅 URL。prepare 当前验证直接 Trojan（TCP/WS/gRPC）；其他协议跳过，链式代理及不安全字段拒绝。独立测试配置不继承客户端 TUN、组、生产规则或监听地址。
+2. 使用私有目录：
 
    ```bash
    umask 077
@@ -44,6 +43,7 @@ private state/               # 禁止进入 Git，0700
    ~/.local/venvs/independent-node-monitor/bin/pip install -r requirements.txt
    export NODE_MONITOR_STATE="$HOME/.local/state/independent-node-monitor"
    export NODE_MONITOR_INTERFACE=wlo1
+   export NODE_MONITOR_WIFI_PROFILE="your-NetworkManager-profile"
    INPUT=/path/outside/git/expanded-clash.yaml
    ~/.local/venvs/independent-node-monitor/bin/python prepare.py "$INPUT"
    install -d -m 700 "$NODE_MONITOR_STATE/bin"
@@ -51,42 +51,56 @@ private state/               # 禁止进入 Git，0700
    "$NODE_MONITOR_STATE/bin/mihomo" -t -d "$NODE_MONITOR_STATE/core" -f "$NODE_MONITOR_STATE/core/config.yaml"
    ```
 
-   需要不同 DNS 时，可在 prepare.py 指定一或多个 `--dns` IPv4 地址（这些地址必须能通过指定 Wi-Fi 使用）；`--unknown-factor` 默认为保守的 10 倍。默认 21999 为独立控制器端口，22001 起每节点独立 HTTP 入站；使用前检查无端口冲突。prepare 拒绝覆盖已有活动数据。创建新活动时使用新的私有状态目录。
-3. 必须启用系统级 systemd 的出口限制，而不是直接裸跑长期任务。复制 `deploy/independent-node-monitor.service.example` 为系统 unit，替换用户名、源码安装路径及可写状态目录；在私有、0600 的 `/etc/independent-node-monitor.env` 填写以下变量（占位内容需替换）：
+   prepare 默认 21999 控制器和 22001 起各节点 listener（仅 loopback），支持 `--dns` 及未知倍率保守值。端口需空闲。**禁止将实际 state 放进源代码仓库。**
+
+3. 安装 Web/worker 系统服务模板 `deploy/independent-node-monitor-web.service.example` 与 `deploy/independent-node-monitor-worker.service.example`，替换实际用户名、源码安装路径、虚拟环境 Python、私有状态目录及接口。两服务之间仅共享私有状态。worker 必须设置 `RestrictNetworkInterfaces=lo wlo1`（其他接口按实际同步修改）、Wi-Fi profile、私有状态，验证断 Wi-Fi 后不回退到以太网。
 
    ```ini
    NODE_MONITOR_STATE=/path/to/private-state
    NODE_MONITOR_INTERFACE=wlo1
-   NODE_MONITOR_WIFI_PROFILE="your-NetworkManager-connection-name"
+   NODE_MONITOR_WIFI_PROFILE="your-NetworkManager-profile"
    NODE_MONITOR_CLOCK_OFFSET=0
    NODE_MONITOR_CLOCK_UNCERTAINTY=0
+   NODE_MONITOR_WEB_HOST=127.0.0.1
+   NODE_MONITOR_WEB_PORT=18081
+   NODE_MONITOR_WEB_TOKEN_FILE=/path/to/private-admin-token
    ```
 
-   Wi-Fi connection name 应从本机 NetworkManager 核实。时钟偏差默认 0，确认系统 UTC epoch 确实偏差后才按“本机 epoch 减真实 UTC epoch”的秒数校正，不修改系统时钟；同一次启动以 CLOCK_BOOTTIME 计时。重启后依赖记录的 UTC 偏移，应核验时钟正确。
-4. 检查内核与 systemd 支持并实际强制 `RestrictNetworkInterfaces=lo wlo1`。若配置其他无线接口，unit 中也必须同步修改。Mihomo 全局及节点出口绑定、显式 Wi-Fi DNS、localhost-only 监听是另一层保护。请先验证只有目标接口产生测试流量，且 Wi-Fi 断开时不会走有线；验证不通过则不要启动活动。配置禁止 fallback/direct 接管，不通过宿主系统 DNS。参考 [Mihomo listeners](https://wiki.metacubex.one/en/config/inbound/listeners/) 与 [systemd.resource-control](https://www.freedesktop.org/software/systemd/man/257/systemd.resource-control.html)。
+   私有 0600 EnvironmentFile；令牌由本机安全生成，Web 默认 loopback，若明确允许局域网访问可绑定相应内网地址。无管理令牌时只读；写操作必须提供 Bearer token。普通 HTTP 的令牌不适合不可信网络，不要将端口对公网开放。
+
+   未校准时间默认 offset=0；若实际 UTC epoch 有偏差，记录“本机 UTC 减真实 UTC”的秒数并显式校正采样时间，不改全局时钟。同一次启动以 CLOCK_BOOTTIME 锚定，系统重启依赖记录的偏移，需确认时钟准确。
+
+   安装 unit 后：
 
    ```bash
    sudo systemctl daemon-reload
-   sudo systemctl enable --now independent-node-monitor.service
-   systemctl status independent-node-monitor.service
-   journalctl -u independent-node-monitor.service --since today --no-pager
+   sudo systemctl enable --now independent-node-monitor-worker.service
+   sudo systemctl enable --now independent-node-monitor-web.service
    ```
 
-   服务故障重启会读取已有 campaign，而不是重新开始 24 小时；普通停止使用 `sudo systemctl stop independent-node-monitor.service`。活动达到截止后结束，不能通过再次启动已经完成的原活动继续采样。不再需要开机运行时，执行 `sudo systemctl disable --now independent-node-monitor.service`。
+   如只需要旧固定活动，保留 legacy unit `deploy/independent-node-monitor.service.example`。不能同时进行两批实际采样；worker 遇到进行中的旧活动只排队等待。测试流量只允许 Wi-Fi，不改变现有有线默认路由、系统代理或服务。
 
-   监听仅绑定 localhost，控制器随机 secret；当前 HTTP 测试入站不带身份认证，因此仅适用于本地用户都可信的测试机器。不开放端口到局域网，不把真实配置交给第三方。
+## 本地数据与维护
 
-## 查看报告
+```text
+private state/（0700）
+  nodes.json                 # 本地安全节点标识
+  core/config.yaml           # 私有节点认证，0600
+  bin/mihomo                 # 校验过的外部二进制
+  campaign.json / monitor.sqlite3 / samples.csv   # 若已有 legacy 活动
+  jobs/<id>/
+    job.json / config.json / campaign.json / monitor.sqlite3
+    samples.csv / summary.json / rank-24h.csv
+```
 
-`summary.json` 提供最近状态、活动进度及排名摘要，`samples.csv` 提供逐条状态和耗时，`rank-24h.csv` 提供全量排名。一次 24 小时活动的 `rank-7d.csv` 只反映该活动覆盖的实际样本，并非七天实测。SQLite 为本地权威记录；复制活跃数据库需使用 SQLite backup，而不是单独复制主 DB 文件。
+SQLite 是原始权威记录。新任务的评分以任务实际选定周期和时段为准，不能把一次 24 小时数据称为真实七天榜。导出不含服务器、UUID、订阅、密码或控制器 secret；节点名称、时间和统计仍属于本地私人数据。活动数据库备份使用 SQLite backup，而非单独复制主 DB 文件。
 
-这些数据可以包含私人节点名称、网络名、时间及本地接口状态，不应公开。真实运行日志也不纳入 Git。节点配置、订阅、密码、数据库、报告、可执行核心均不发布。
-
-## 开发与验证
+## 开发测试
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
+node --check web/app.js
 ```
 
-回归测试只用合成节点、临时数据库和模拟 HTTP，CI 不进行真实联网测速，不使用真实订阅或 OpenAI key。新提交须逐项审查 staged 文件，并扫描凭据、订阅 URL、私有配置和报告，禁止无审查的全目录提交。Mihomo 版本、实机接口约束和网络行为的集成验证需在用户授权的独立测试设备上完成。
+CI 使用合成节点、临时数据库、模拟 HTTP/ICMP，不访问真实代理或 OpenAI key。真实订阅、节点配置、二进制、数据库、运行日志、结果、环境及令牌永不上传 Git。仅提交审查过的源码、模板和合成测试。参考 [Mihomo listeners](https://wiki.metacubex.one/en/config/inbound/listeners/)、[clash-speedtest](https://github.com/faceair/clash-speedtest)、[Uptime Kuma](https://github.com/louislam/uptime-kuma)、[Gatus](https://github.com/TwiN/gatus)、[systemd network interfaces](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html#RestrictNetworkInterfaces=)。

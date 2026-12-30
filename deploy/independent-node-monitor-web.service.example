@@ -1,0 +1,25 @@
+# Replace MONITOR_USER, private state, code path and Python environment.
+# The Web service is not a proxy and never performs network measurements.
+[Unit]
+Description=Independent node quality dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=MONITOR_USER
+WorkingDirectory=/opt/independent-node-monitor
+EnvironmentFile=/etc/independent-node-monitor.env
+ExecStart=/usr/bin/python3 /opt/independent-node-monitor/webapp.py
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/path/to/private-state/jobs
+InaccessiblePaths=-/path/to/private-state/core -/path/to/private-state/bin
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

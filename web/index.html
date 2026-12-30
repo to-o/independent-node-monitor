@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>节点稳定性评分</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/">
+      <span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 20h5l3-9 5 14 4-13 2 8h3" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span><b>节点稳定性评分</b><small>持续采样 · 真实访问 · 独立测试</small></span>
+    </a>
+    <nav aria-label="主导航">
+      <button class="nav-item active" id="current-nav" type="button">本轮评分</button>
+      <button class="nav-item" id="history-nav" type="button">历史任务</button>
+    </nav>
+    <div class="header-actions">
+      <button class="button subtle icon-button" id="refresh" type="button" aria-label="刷新数据" title="刷新数据"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6M20 4v7h-7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.8"/></svg></button>
+      <button class="button primary" id="create-task" type="button"><span aria-hidden="true">＋</span> 新建测试</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div id="notice" class="notice" hidden role="status"></div>
+  <section id="overview-page">
+    <section class="campaign surface" id="campaign" aria-labelledby="task-title">
+      <div class="campaign-intro"><div><div class="eyebrow">当前任务</div><h1 id="task-title">正在获取测试任务</h1><p id="task-subtitle" class="muted"></p></div><div class="campaign-actions"><span id="task-status" class="badge neutral">连接中</span><button id="stop-task" class="button danger subtle" hidden type="button">停止测试</button></div></div>
+      <div class="progress-section" id="progress-section" hidden>
+        <div class="progress-meta"><span id="progress-caption">采样进度</span><strong id="progress-amount">—</strong></div>
+        <div class="progress-track"><div id="progress-bar"></div></div>
+        <div class="progress-notes" id="progress-notes"></div>
+      </div>
+      <div id="campaign-meta" class="campaign-meta"></div>
+    </section>
+    <section class="recommendation surface" id="recommendation" aria-live="polite">
+      <div class="signal-logo" aria-hidden="true"><svg viewBox="0 0 28 28" fill="none"><path d="M6 21v-5m5 5V11m5 10V7m5 14V4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></div>
+      <div><div class="eyebrow">综合评分</div><h2 id="recommend-title">正在采集数据</h2><p id="recommend-text" class="muted">样本足够后再评选稳定节点。</p></div>
+      <button id="recommend-detail" class="button subtle" type="button" hidden>查看依据 <span aria-hidden="true">→</span></button>
+    </section>
+    <section class="surface ranking" aria-labelledby="ranking-title">
+      <div class="section-head">
+        <div><h2 id="ranking-title">节点排名 <span class="count" id="node-count"></span></h2><p>优先考虑持续可达性、慢请求和有效样本；速度并不代表稳定。</p></div>
+        <div class="table-controls"><div class="segmented" id="ranking-mode" aria-label="排序模式">
+          <button type="button" data-mode="overall" aria-pressed="true" class="selected">综合</button><button type="button" data-mode="openai" aria-pressed="false">OpenAI 优先</button><button type="button" data-mode="download" aria-pressed="false">下载优先</button>
+        </div><label class="search"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.7"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg><input type="search" id="search" placeholder="搜索节点" autocomplete="off"></label></div>
+      </div>
+      <div class="table-wrap">
+        <table id="rank-table">
+          <thead><tr><th scope="col" class="tiny-col">排名</th><th scope="col">节点</th><th scope="col">评分</th><th scope="col">Google<span>成功率 / P95</span></th><th scope="col">OpenAI API<span>可达率 / P95</span></th><th scope="col">下载<span>有效吞吐</span></th><th scope="col">覆盖<span>有效样本 / 应采</span></th><th scope="col"><span class="sr-only">详情</span></th></tr></thead>
+          <tbody id="rank-body"><tr><td colspan="8" class="empty-cell">正在加载排名…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="table-footer"><span id="ranking-summary">—</span><div class="table-foot-actions"><label class="export-control" id="export-control" hidden><span>导出 CSV</span><select id="export-kind" aria-label="选择导出文件"><option value="rank">节点评分</option><option value="samples">采样记录</option><option value="endpoint">入口 ICMP</option></select></label><button id="export-button" class="button subtle" hidden type="button">下载</button><button id="show-all" class="button subtle" hidden type="button">展开全部</button></div></div>
+      <p class="footnote">OpenAI 仅验证 API 网关的真实 HTTPS 可达性，不代表已登录 ChatGPT 可用。无有效采样或未执行测速以「—」表示；不同任务的结果不混合排名。</p>
+    </section>
+  </section>
+  <section id="history-page" hidden>
+    <section class="surface history" aria-labelledby="history-title">
+      <div class="section-head"><div><div class="eyebrow">持续对比</div><h1 id="history-title">历史任务</h1><p>每轮任务独立保存配置、原始采样及统计结果。</p></div></div>
+      <div id="history-list" class="history-list"></div>
+    </section>
+  </section>
+  <footer><span>独立监测服务 · 本地数据</span><span id="last-sync">尚未同步</span></footer>
+</main>
+<dialog id="node-dialog" class="drawer" aria-labelledby="node-title">
+  <div class="drawer-head"><div><div class="eyebrow">节点详情</div><h2 id="node-title">—</h2><p id="node-subtitle" class="muted"></p></div><button class="button subtle close-button" type="button" data-close="node-dialog" aria-label="关闭详情">×</button></div>
+  <div id="node-content" class="drawer-body"><p class="muted">正在加载…</p></div>
+</dialog>
+<dialog id="task-dialog" class="drawer" aria-labelledby="task-form-title">
+  <div class="drawer-head"><div><div class="eyebrow">独立测试</div><h2 id="task-form-title">新建测试任务</h2><p class="muted">不会修改正在使用的 FlClash 配置或代理。</p></div><button class="button subtle close-button" type="button" data-close="task-dialog" aria-label="关闭创建任务">×</button></div>
+  <form id="task-form" novalidate>
+    <div class="drawer-body">
+      <div class="form-warning" id="active-warning" hidden>已有任务运行。请先等待完成，或停止当前任务。</div>
+      <fieldset><legend>测试计划</legend>
+        <label class="field">任务名称<input name="name" required maxlength="100" placeholder="例如 24 小时稳定性测试"></label>
+        <div class="form-grid">
+          <label class="field">站点采样间隔（分钟）<input name="interval_minutes" type="number" min="5" max="1440" step="1" value="10" required><small>5–1440 分钟</small></label>
+          <label class="field">测试时长（小时）<input name="duration_hours" type="number" min="1" max="168" step="1" value="24" required><small>1–168 小时</small></label>
+        </div>
+        <div class="target-pills"><span>Google HTTPS</span><span>OpenAI API HTTPS</span></div>
+      </fieldset>
+      <fieldset><legend>下载测速</legend>
+        <div class="form-grid">
+          <label class="field">间隔（分钟）<input name="download_interval_minutes" type="number" min="0" max="1440" step="1" value="30" required><small>0 关闭；否则 10–1440</small></label>
+          <label class="field">每轮节点数<input name="download_nodes_per_round" type="number" min="1" max="8" step="1" value="2" required><small>轮流测试，避免拥挤</small></label>
+          <label class="field">单次下载大小（MiB）<input name="download_mib" type="number" min="0.25" max="16" step="0.25" value="1" required></label>
+          <label class="field">下载流量预算（MiB）<input name="download_budget_mib" type="number" min="0" max="4096" step="1" value="160" required></label>
+        </div>
+        <div class="estimate" id="estimate" aria-live="polite">预计采样量 —</div>
+        <p class="form-caption">预算为下载测速上限，未包含握手、站点请求等额外流量。达到预算后停止后续下载测试。</p>
+      </fieldset>
+      <fieldset><legend>测试节点 <span id="selected-count" class="count"></span></legend>
+        <div class="node-select-toolbar"><label class="select-all"><input id="select-all" type="checkbox" checked> 全选</label><input id="inventory-search" type="search" placeholder="筛选节点"></div>
+        <div id="node-select" class="node-select"></div>
+      </fieldset>
+      <fieldset><legend>操作授权</legend><label class="field">管理令牌<input name="token" type="password" autocomplete="off" spellcheck="false" placeholder="仅用于本次操作" required><small>令牌不会写入浏览器存储，也不会出现在 URL 中。</small></label></fieldset>
+      <div id="create-error" class="form-warning error" hidden role="alert"></div>
+    </div>
+    <div class="drawer-foot"><button class="button subtle" data-close="task-dialog" type="button">取消</button><button id="submit-task" class="button primary" type="submit">开始测试</button></div>
+  </form>
+</dialog>
+<dialog id="stop-dialog" class="modal" aria-labelledby="stop-title">
+ <form id="stop-form" novalidate>
+  <h2 id="stop-title">停止当前测试？</h2><p>已采集的记录会保留，尚未开始的测试轮次将不再执行。</p>
+  <label class="field">管理令牌<input name="token" type="password" required autocomplete="off" placeholder="输入令牌以确认"></label>
+  <div id="stop-error" class="form-warning error" hidden role="alert"></div>
+  <div class="modal-actions"><button class="button subtle" type="button" data-close="stop-dialog">取消</button><button class="button danger-solid" id="submit-stop" type="submit">确认停止</button></div>
+ </form>
+</dialog>
+</body>
+</html>

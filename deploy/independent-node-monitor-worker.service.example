@@ -1,0 +1,28 @@
+# The queue worker may run while the existing legacy baseline runs: it waits
+# without probing/binding ports until that baseline has completed. Never run
+# two measurement campaigns concurrently. Use a private, prepared state ROOT.
+[Unit]
+Description=Independent proxy measurement queue worker
+Wants=network-online.target
+After=network-online.target NetworkManager.service
+
+[Service]
+Type=simple
+User=MONITOR_USER
+WorkingDirectory=/opt/independent-node-monitor
+EnvironmentFile=/etc/independent-node-monitor.env
+ExecStart=/usr/bin/python3 /opt/independent-node-monitor/jobs.py worker
+Restart=on-failure
+RestartSec=10s
+UMask=0077
+KillMode=control-group
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only
+ReadWritePaths=/path/to/private-state
+RestrictNetworkInterfaces=lo wlo1
+
+[Install]
+WantedBy=multi-user.target
